@@ -462,6 +462,23 @@ def rendering_equation_chunk(base_color, roughness, normal,
 def rendering_equation(base_color, roughness, normals, position, viewdirs, pc, pipe, training=False, f0=0.04,
                        relight=False, camera_center=None, envlight=None, xyz=None, scales=None, sh_features=None,
                        rotation=None, opacity=None, **kwargs):
+    if kwargs.get('directional_lights') is not None and envlight is not None:
+        # 原生统一混合光：EnvLight 半球积分（含 BVH V_env，间接光按 pipe.wo_indirect）
+        # 与 SUN delta 直射（1-ray BVH V_sun，强制不重复 SH 间接项）在线性辐亮度相加。
+        # 前向与 1107/1115 snapshot 的 stage3_el_eldl_mixed 包装逐项一致。
+        environment = dict(kwargs)
+        environment['directional_lights'] = None
+        env = rendering_equation(base_color, roughness, normals, position, viewdirs, pc, pipe, training, f0,
+                                 relight, camera_center, envlight, xyz, scales, sh_features, rotation, opacity,
+                                 **environment)
+        sun = rendering_equation_directional(base_color, roughness, normals, position, viewdirs, pc, pipe,
+            kwargs['directional_lights'], training=training, relight=relight, camera_center=camera_center,
+            xyz=xyz, scales=scales, sh_features=sh_features, rotation=rotation, opacity=opacity,
+            skip_tracer=kwargs.get('skip_tracer', False), force_no_indirect=True)
+        summed = {'diffuse', 'specular', 'light_direct', 'light', 'light_blocked'}
+        result = {k: (env[k] + sun[k] if k in summed else env[k]) for k in env}
+        result['sun_visibility'] = sun['visibility']
+        return result
     if kwargs.get('directional_lights') is not None:
         return rendering_equation_directional(base_color, roughness, normals, position, viewdirs, pc, pipe,
             kwargs['directional_lights'], training=training, relight=relight, camera_center=camera_center,
@@ -597,7 +614,7 @@ def rendering_equation(base_color, roughness, normals, position, viewdirs, pc, p
 def rendering_equation_directional(base_color, roughness, normals, position, viewdirs, pc, pipe,
                                   lights, training=False, relight=False, camera_center=None,
                                   xyz=None, scales=None, sh_features=None, rotation=None, opacity=None,
-                                  skip_tracer=False):
+                                  skip_tracer=False, force_no_indirect=False):
     """SUN是离散delta光源：直接求和BRDF×辐照度×cos×透射率，不做半球面积加权。"""
     directions, irradiances = lights
     directions = directions.to(device=normals.device, dtype=normals.dtype)
@@ -619,7 +636,7 @@ def rendering_equation_directional(base_color, roughness, normals, position, vie
                           camera_center=camera_center, xyz=xyz, scales=scales, rotation=rotation,
                           opacity=opacity, use_zeros=True)
         visibility = (1 - traced['alpha'][..., None]).clamp(0, 1)
-        if pipe.detach_indirect:
+        if pipe.detach_indirect or getattr(pipe, 'pbr_detach_sun_visibility', False):
             visibility = visibility.detach()
     cosine = (normals[:, None] * incident).sum(-1, keepdim=True).clamp_min(0)
     transport = irradiances[None] * visibility * cosine
@@ -627,7 +644,7 @@ def rendering_equation_directional(base_color, roughness, normals, position, vie
     specular = (GGX_specular(normals, viewdirs, incident, roughness, fresnel=.04) * transport).sum(1)
     local_mean = torch.zeros_like(base_color)
     # 保留原生Stage1 SH间接光近似；转灯时仍是来源照明的近似，可用wo_indirect_relight关闭。
-    indirect_disabled = pipe.wo_indirect or (relight and pipe.wo_indirect_relight)
+    indirect_disabled = force_no_indirect or pipe.wo_indirect or (relight and pipe.wo_indirect_relight)
     if not indirect_disabled and not skip_tracer:
         incoming, areas = sample_incident_rays(normals, training, pipe.diffuse_sample_num)
         traced = pc.trace(position.unsqueeze(1) + incoming * pipe.light_t_min, incoming,

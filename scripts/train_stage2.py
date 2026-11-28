@@ -408,7 +408,8 @@ def prepare_output_and_logger(args):
     return tb_writer
 
 
-if __name__ == "__main__":
+def main(argv=None, trainer_cls=None, extend_parser=None, after_parse=None):
+    """原入口逻辑不变；trainer_cls/extend_parser/after_parse 供派生训练脚本（如 planA1128）复用全部校验与落盘。"""
     # Set up command line argument parser
     parser = ArgumentParser(description="Training script parameters")
     lp = ModelParams(parser)
@@ -425,7 +426,11 @@ if __name__ == "__main__":
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--deform-type", type=str, default='mlp')
 
-    args = parser.parse_args(sys.argv[1:])
+    if extend_parser is not None:
+        extend_parser(parser)
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    if after_parse is not None:
+        after_parse(args, parser)
     args.render_mode = normalize_render_mode(args.render_mode)
     apply_loss_preset(args)
     args.save_iterations.append(args.iterations)
@@ -521,7 +526,7 @@ if __name__ == "__main__":
         args.pbr_gt_lights_path = str(snapshot.resolve())
         (Path(args.model_path)/'stage2_config.json').write_text(json.dumps(vars(args), indent=2)+'\n')
     prepare_backend(args.model_path, args)
-    trainer = Trainer(args=args, dataset=lp.extract(args), opt=op.extract(args), pipe=pp.extract(args),
+    trainer = (Trainer if trainer_cls is None else trainer_cls)(args=args, dataset=lp.extract(args), opt=op.extract(args), pipe=pp.extract(args),
               testing_iterations=args.test_iterations, saving_iterations=args.save_iterations,
               load_iter=args.load_iter)
 
@@ -529,4 +534,8 @@ if __name__ == "__main__":
 
     # All done
     print("\nTraining complete.")
+    return trainer
 
+
+if __name__ == "__main__":
+    main()

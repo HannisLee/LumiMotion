@@ -138,8 +138,9 @@ class NativePBRGeometry:
 def validate_pbr_geometry(args):
     if not getattr(args, 'pbr_optimize_geometry', False):
         return
-    if args.render_mode != 'original_ir' or args.pbr_light_mode != 'gt_directional':
-        raise ValueError('原生PBR几何微调仅适用于GT方向光原生PBR。')
+    mixed = (args.pbr_light_mode == 'envmap' and bool(getattr(args, 'pbr_mixed_lights_path', '')))
+    if args.render_mode != 'original_ir' or (args.pbr_light_mode != 'gt_directional' and not mixed):
+        raise ValueError('原生PBR几何微调仅适用于GT方向光原生PBR，或环境光+方向光混合PBR。')
     positive = ['pbr_geometry_xyz_lr', 'pbr_geometry_rotation_lr', 'pbr_geometry_max_displacement', 'pbr_plane_band']
     weights = ['lambda_pbr_normal_depth', 'lambda_pbr_plane_normal', 'lambda_pbr_plane_position',
                'lambda_pbr_xyz_anchor', 'lambda_pbr_rotation_anchor', 'lambda_pbr_silhouette']

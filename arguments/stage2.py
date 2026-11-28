@@ -11,6 +11,11 @@ class Stage2PipelineParams(PipelineParams):
         self.pbr_learn_light_intensity = False
         self.pbr_rasterizer_backend = "installed"
         self.pbr_directional_actual_ray_budget = False
+        # 环境光+SUN 原生混合：方向表路径（仅登记；训练/渲染入口显式传入方向光张量）。
+        self.pbr_mixed_lights_path = ""
+        self.pbr_static_parent = False
+        # 仅对SUN 1-ray可见性截断梯度（几何与光向均不经不连续阴影射线求导）。
+        self.pbr_detach_sun_visibility = False
         super().__init__(parser)
 
 
