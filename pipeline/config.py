@@ -48,7 +48,6 @@ def architecture(parent):
 def configure(parser, config):
     fixed = dict(
         arm="E2",
-        arm_role="estimated_light",
         env_spec="ss",
         ggx_stable=True,
         sun_is_use_vis=1,
@@ -65,6 +64,7 @@ def configure(parser, config):
         test_light_folder="images",
     )
     options = {
+        "arm_role": str,
         "dataset_tag": str,
         "source_path": str,
         "stage1_model_path": str,
@@ -107,6 +107,11 @@ def configure(parser, config):
             config[key] = float(config[key])
         if type(config[key]) is not kind:
             parser.error(f"{key} 应为 {kind.__name__}")
+    if config["arm_role"] not in ("estimated_light", "oracle_light"):
+        parser.error("arm_role 只能是 estimated_light 或 oracle_light")
+    oracle = config["arm_role"] == "oracle_light"
+    if oracle and "ORACLE" not in str(Path(config["model_path"]).absolute()):
+        parser.error("使用真值灯方向时，输出路径必须含 ORACLE")
     if not (
         0 < config["rough_init"] < 1
         and 0 <= config["sun_is_beta"] <= 1
@@ -134,8 +139,8 @@ def configure(parser, config):
         if path.name == "lights.json" or not path.is_file():
             parser.error(f"需要估光输出 {name}")
         meta = json.loads(path.read_text())
-        if meta.get("gt_read") is not False or meta.get("gt_directions_used") is not False:
-            parser.error("方向表缺少零真值声明")
+        if meta.get("gt_read") is not oracle or meta.get("gt_directions_used") is not oracle:
+            parser.error("方向表的真值声明与 arm_role 不一致")
         config[name] = str(path)
     if config["joint_init_npz"] and not Path(config["joint_init_npz"]).is_file():
         parser.error("静态联合初值不存在")
@@ -144,5 +149,5 @@ def configure(parser, config):
         **config,
         pbr_geometry_warmup=min(2000, config["iterations"] - config["load_iter"] - 1),
         pbr_detach_sun_visibility=True,
-        gt_read=False,
+        gt_read=oracle,
     )

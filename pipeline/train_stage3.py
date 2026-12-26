@@ -174,6 +174,10 @@ class Stage3Trainer(stage2.Trainer):
             arm=self.args.arm,
             dataset=self.args.dataset_tag,
         )
+        if self.args.gt_read:
+            meta.update(
+                gt_directions_used=True, gt_read=True, oracle_note="灯方向为真值【ORACLE】，仅作对照"
+            )
         summary = self.sun.export(folder, self.test_records, meta)
         record = dict(
             iteration=it,
@@ -183,7 +187,8 @@ class Stage3Trainer(stage2.Trainer):
             initial_direction_source=self.args.pbr_mixed_lights_path,
             environment_and_directional=True,
             gt_intensity_used=False,
-            gt_read=False,
+            gt_directions_used=self.args.gt_read,
+            gt_read=self.args.gt_read,
             hotdog_meta=dict(
                 dataset=self.args.dataset_tag,
                 arm=self.args.arm,
@@ -208,7 +213,7 @@ def main(config):
     )
     summary = dict(
         dataset=trainer.args.dataset_tag,
-        gt_read=False,
+        gt_read=trainer.args.gt_read,
         bvh_rebuilds=trainer.rebuilds,
         iterations=[trainer.load_iter, trainer.opt.iterations],
         last_metrics=getattr(trainer, "last", {}),
