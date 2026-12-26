@@ -1,0 +1,52 @@
+# 对齐 1220-32。输入来自 1214-30 的 V2 TRAIN，1214-31 B00，1214-32 E4 估光，1220-30 的 hotdogV2_r3 静态联合搜索初值。
+# 输出改为独立目录，可用 --set model_path=新目录/model_mlp 指定。
+dataset_tag: hotdog
+source_path: /home/han.li/reproduce/LumiMotion-stage2-perlight/output/1214-30-LH-S-EL-DL-V3-hotdog-V2-三阶段总控/train_source
+stage1_model_path: /home/han.li/reproduce/LumiMotion-stage2-perlight/output/1214-31-LH-S-EL-DL-V3-hotdog-V2-B00Stage1/model_mlp
+pbr_mixed_lights_path: /home/han.li/reproduce/output/1214-32-LH-S-EL-DL-V3-hotdog-V2-Stage2估光/e4_train_directions.json
+init_test_directions: /home/han.li/reproduce/output/1214-32-LH-S-EL-DL-V3-hotdog-V2-Stage2估光/e4_test_directions.json
+model_path: output/hotdog_moving_light/model_mlp
+load_iter: 35000
+iterations: 55000
+save_iterations:
+- 40000
+- 55000
+is_blender: true
+eval: true
+load2gpu_on_the_fly: true
+resolution: 2
+train_light_folder: images
+test_light_folder: images
+gt_alpha_mask_as_scene_mask: true
+diffuse_sample_num: 128
+trace_num_rays: 65536
+depth_ratio: 1.0
+pbr_rasterizer_backend: lumimotion
+arm: E2
+wo_indirect: true
+pbr_optimize_geometry: true
+pbr_freeze_opacity: true
+lambda_pbr_plane_normal: 0.5
+lambda_pbr_plane_position: 0.1
+env_spec: ss
+rough_init: 0.5
+rough_lr_mult: 25.0
+ggx_stable: true
+ggx_r_floor: 0.06
+sun_is_beta: 0.7
+sun_is_sigma_deg: 6.0
+sun_is_use_vis: 1
+env_rough_detach: true
+is_dynamic: true
+is_refresh_every: 4000
+rot_lr: 0.0002
+lambda_normal_depth: 0.05
+r17_tag: r6-1220-32
+arm_role: estimated_light
+dynamic_bvh_rebuild_every: 0
+joint_init_npz: /home/han.li/reproduce/LumiMotion-stage2-perlight/output/1220-30-粗糙度法线联合搜索零GT/hotdogV2_r3/search_gaussians.npz
+joint_tag: 1220-32
+rough_init_clamp_min: 0.06
+rough_init_clamp_max: 0.98
+# 0 等同参照实验；其他值在训练器构造完成后重置随机种子。
+seed: 0

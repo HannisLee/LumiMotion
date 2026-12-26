@@ -29,7 +29,8 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
               detach_scale=False, detach_rot=False, detach_opacity=False, scale_const=None,
               d_rotation_bias=None, depth_filtering=False, raster_settings_override=None, opt=None,
               training=False, relight=False, env_light=None, base_color_scale=None, material_only=False, rot_env_x=None,
-              colmap_transform=False, override_dirs=None, skip_tracer=False, directional_lights=None):
+              colmap_transform=False, override_dirs=None, skip_tracer=False, directional_lights=None,
+              pixel_weights=None, shading=None):
     """
     Render the scene. 
 
@@ -282,7 +283,10 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
             if num_pixels > mask_sum:
                 ray_ids = torch.arange(mask_sum, device='cuda')
             else:
-                ray_ids = torch.multinomial(torch.ones(mask_sum, device=mask_sum.device), num_pixels, replacement=False)
+                weights = torch.ones(mask_sum, device=mask_sum.device)
+                if pixel_weights is not None and pixel_weights.numel() == weights.numel():
+                    weights = pixel_weights
+                ray_ids = torch.multinomial(weights, num_pixels, replacement=False)
 
             mask_ = mask_alpha[mask_alpha]
             mask_[ray_ids] = False
@@ -304,7 +308,7 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
                                             camera_center=viewpoint_camera.camera_center,
                                             envlight=env_light, xyz=means3D, scales=scales, sh_features=sh_features, rotation=rotations,
                                             opacity=opacity, colmap_transform=colmap_transform,
-                                            override_dirs=None, rot_env_x=None, skip_tracer=False,
+                                            override_dirs=None, rot_env_x=None, skip_tracer=False, shading=shading,
                                             directional_lights=directional_lights)
     else:
         render_results = rendering_equation_chunk(rendered_base_color.permute(1, 2, 0)[mask],
@@ -468,13 +472,17 @@ def rendering_equation(base_color, roughness, normals, position, viewdirs, pc, p
         # 前向与 1107/1115 snapshot 的 stage3_el_eldl_mixed 包装逐项一致。
         environment = dict(kwargs)
         environment['directional_lights'] = None
-        env = rendering_equation(base_color, roughness, normals, position, viewdirs, pc, pipe, training, f0,
+        shading = kwargs.get('shading')
+        env_rough = roughness.detach() if shading is not None and shading.detach else roughness
+        env = rendering_equation(base_color, env_rough, normals, position, viewdirs, pc, pipe, training, f0,
                                  relight, camera_center, envlight, xyz, scales, sh_features, rotation, opacity,
                                  **environment)
+        if shading is not None:
+            env['specular'] = shading.environment(env_rough, normals, viewdirs, pc, envlight)
         sun = rendering_equation_directional(base_color, roughness, normals, position, viewdirs, pc, pipe,
             kwargs['directional_lights'], training=training, relight=relight, camera_center=camera_center,
             xyz=xyz, scales=scales, sh_features=sh_features, rotation=rotation, opacity=opacity,
-            skip_tracer=kwargs.get('skip_tracer', False), force_no_indirect=True)
+            skip_tracer=kwargs.get('skip_tracer', False), force_no_indirect=True, shading=shading)
         summed = {'diffuse', 'specular', 'light_direct', 'light', 'light_blocked'}
         result = {k: (env[k] + sun[k] if k in summed else env[k]) for k in env}
         result['sun_visibility'] = sun['visibility']
@@ -580,7 +588,9 @@ def rendering_equation(base_color, roughness, normals, position, viewdirs, pc, p
 
     n_d_i = (normals[:, None] * incident_dirs).sum(-1, keepdim=True).clamp(min=0)
     f_d = base_color[:, None] / np.pi  # *0+1, for quick vis only illum
-    f_s = GGX_specular(normals, viewdirs, incident_dirs, roughness, fresnel=0.04)
+    shading = kwargs.get('shading')
+    ggx = GGX_specular if shading is None else shading.ggx
+    f_s = ggx(normals, viewdirs, incident_dirs, roughness, fresnel=0.04)
 
     transport = incident_lights * incident_areas * n_d_i  # （num_pts, num_sample, 3)
     diffuse = ((f_d) * transport).mean(dim=-2)
@@ -614,7 +624,7 @@ def rendering_equation(base_color, roughness, normals, position, viewdirs, pc, p
 def rendering_equation_directional(base_color, roughness, normals, position, viewdirs, pc, pipe,
                                   lights, training=False, relight=False, camera_center=None,
                                   xyz=None, scales=None, sh_features=None, rotation=None, opacity=None,
-                                  skip_tracer=False, force_no_indirect=False):
+                                  skip_tracer=False, force_no_indirect=False, shading=None):
     """SUN是离散delta光源：直接求和BRDF×辐照度×cos×透射率，不做半球面积加权。"""
     directions, irradiances = lights
     directions = directions.to(device=normals.device, dtype=normals.dtype)
@@ -641,7 +651,8 @@ def rendering_equation_directional(base_color, roughness, normals, position, vie
     cosine = (normals[:, None] * incident).sum(-1, keepdim=True).clamp_min(0)
     transport = irradiances[None] * visibility * cosine
     diffuse = (base_color[:, None] / math.pi * transport).sum(1)
-    specular = (GGX_specular(normals, viewdirs, incident, roughness, fresnel=.04) * transport).sum(1)
+    ggx = GGX_specular if shading is None else shading.ggx
+    specular = (ggx(normals, viewdirs, incident, roughness, fresnel=.04) * transport).sum(1)
     local_mean = torch.zeros_like(base_color)
     # 保留原生Stage1 SH间接光近似；转灯时仍是来源照明的近似，可用wo_indirect_relight关闭。
     indirect_disabled = force_no_indirect or pipe.wo_indirect or (relight and pipe.wo_indirect_relight)
@@ -671,7 +682,8 @@ def GGX_specular(
         pts2c,
         pts2l,
         roughness,
-        fresnel
+        fresnel,
+        denominator_min=1e-6
 ):
     L = F.normalize(pts2l, dim=-1)  # [nrays, nlights, 3]
     V = F.normalize(pts2c, dim=-1)  # [nrays, 3]
@@ -697,7 +709,7 @@ def GGX_specular(
 
     nom1 = NoV * (1 - k) + k
     nom2 = NoL * (1 - k[:, None, :]) + k[:, None, :]
-    nom = (4 * np.pi * nom0 * nom0 * nom1[:, None, :] * nom2).clamp_(1e-6, 4 * np.pi)
+    nom = (4 * np.pi * nom0 * nom0 * nom1[:, None, :] * nom2).clamp_(denominator_min, 4 * np.pi)
     spec = frac / nom
     return spec
 

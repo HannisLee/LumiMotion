@@ -11,7 +11,7 @@
 
 import torch
 import math
-from diff_surfel_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+from scene.pbr_rasterizer import rasterizer_classes
 from scene.gaussian_model import GaussianModel
 from utils.point_utils import depth_to_normal
 import numpy as np
@@ -54,6 +54,7 @@ def render(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
     except:
         pass
 
+    GaussianRasterizationSettings, GaussianRasterizer = rasterizer_classes(pipe)
     # Set up rasterization configuration
     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
     tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
