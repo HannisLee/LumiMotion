@@ -3,6 +3,7 @@
 import argparse
 import ast
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -11,7 +12,13 @@ import yaml
 
 
 SUN_DEFAULTS = {"sun_angular_radius_deg": 0.0, "sun_disk_samples": 512}
-OPTIONAL_DEFAULTS = {**SUN_DEFAULTS, "oracle_normal_dir": "", "oracle_albedo_dir": ""}
+OPTIONAL_DEFAULTS = {
+    **SUN_DEFAULTS,
+    "oracle_normal_dir": "",
+    "oracle_albedo_dir": "",
+    "albedo_group_labels": "",
+    "lambda_albedo_group": 0.0,
+}
 
 
 def runtime():
@@ -96,6 +103,8 @@ def configure(parser, config):
         "sun_disk_samples": int,
         "oracle_normal_dir": str,
         "oracle_albedo_dir": str,
+        "albedo_group_labels": str,
+        "lambda_albedo_group": float,
         "is_refresh_every": int,
         "rot_lr": float,
         "lambda_normal_depth": float,
@@ -116,6 +125,9 @@ def configure(parser, config):
     radius = config["sun_angular_radius_deg"]
     if type(radius) not in (int, float) or not 0 <= radius <= 30:
         parser.error("sun_angular_radius_deg 应在 0 到 30 度之间")
+    lam_ag = config["lambda_albedo_group"]
+    if type(lam_ag) not in (int, float) or not math.isfinite(lam_ag) or lam_ag < 0:
+        parser.error("lambda_albedo_group 应为有限非负数")
     for key, kind in options.items():
         if kind is float:
             config[key] = float(config[key])
@@ -146,6 +158,15 @@ def configure(parser, config):
         if not (albedo_root / "albedo").is_dir():
             parser.error(f"真值反照率目录不存在：{albedo_root / 'albedo'}")
         config["oracle_albedo_dir"] = str(albedo_root)
+    has_ag_labels = bool(config["albedo_group_labels"])
+    has_ag_lambda = config["lambda_albedo_group"] > 0.0
+    if has_ag_labels != has_ag_lambda:
+        parser.error("albedo_group_labels 和 lambda_albedo_group 必须同时提供或同时不提供")
+    if has_ag_labels:
+        labels_path = Path(config["albedo_group_labels"]).resolve()
+        if not labels_path.is_file():
+            parser.error(f"反照率分组标签文件不存在：{labels_path}")
+        config["albedo_group_labels"] = str(labels_path)
     if not (
         0 < config["rough_init"] < 1
         and 0 <= config["sun_is_beta"] <= 1

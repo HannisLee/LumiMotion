@@ -1,5 +1,6 @@
 """固定估计光向的 Stage 3 训练入口。"""
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -83,6 +84,115 @@ def load_gt_albedo(root: Path, key: str, height: int, width: int) -> torch.Tenso
     return torch.from_numpy(albedo_lin)
 
 
+def linear_to_srgb_torch(x: torch.Tensor) -> torch.Tensor:
+    """线性 RGB 转 sRGB（单次转换，clamp_min(1e-6) 避免 0 处导数非有限）。"""
+    x = x.clamp(0.0, 1.0)
+    return torch.where(x <= 0.0031308, 12.92 * x, 1.055 * x.clamp_min(1e-6) ** (1.0 / 2.4) - 0.055)
+
+
+class AlbedoGroupConstraint:
+    """零真值像素级共享反照率约束：λ × mean |sRGB(A) - sRGB(m)|。"""
+
+    def __init__(
+        self,
+        labels_path: Path,
+        expected_shapes: dict,
+        device: str = "cuda",
+        decay: float = 0.99,
+        init_weight: float = 500.0,
+        min_pixels: int = 100,
+    ):
+        self.path = Path(labels_path).resolve()
+        self.sha256 = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        with np.load(self.path) as z:
+            if "palette" not in z.files:
+                raise ValueError(f"反照率分组标签缺少 palette：{self.path}")
+            palette = np.asarray(z["palette"], dtype=np.float32)
+            if palette.ndim != 2 or palette.shape[1] != 3 or palette.shape[0] < 1 or not np.isfinite(palette).all():
+                raise ValueError(f"反照率分组 palette 形状或数值异常：{palette.shape}")
+            raw_labels = {}
+            for name in z.files:
+                if name == "palette":
+                    continue
+                if not name.startswith("f"):
+                    raise ValueError(f"反照率分组标签键名异常：{name}")
+                arr = np.asarray(z[name])
+                if arr.ndim != 2:
+                    raise ValueError(f"反照率分组标签帧 {name} 维度异常：{arr.shape}")
+                raw_labels[name[1:]] = arr
+        missing = sorted(set(expected_shapes) - set(raw_labels))
+        if missing:
+            raise ValueError(f"反照率分组标签缺帧（缺 {len(missing)} 帧，示例：{missing[:5]}）")
+        self.k = int(palette.shape[0])
+        self.labels = {}
+        for fkey, shape in expected_shapes.items():
+            arr = raw_labels[fkey]
+            if tuple(arr.shape) != tuple(shape):
+                raise ValueError(f"标签帧 {fkey} 形状 {tuple(arr.shape)} 与训练相机 {tuple(shape)} 不匹配")
+            valid_vals = arr[arr != 255]
+            if valid_vals.size and (int(valid_vals.min()) < 0 or int(valid_vals.max()) >= self.k):
+                raise ValueError(f"标签帧 {fkey} 含越界组编号（允许 0..{self.k - 1} 或 255）")
+            self.labels[fkey] = (fkey, torch.from_numpy(arr.astype(np.int64)))
+        self.device = device
+        self.decay = float(decay)
+        self.init_weight = float(init_weight)
+        self.min_pixels = int(min_pixels)
+        self.mean = torch.from_numpy(palette).to(device=device, dtype=torch.float32)
+        self.cnt = torch.full((self.k,), self.init_weight, device=device, dtype=torch.float32)
+        self.sum = self.mean * self.init_weight
+        self.active_steps = 0
+        self.total_steps = 0
+        self.active_px = 0
+        self.total_px = 0
+        self.frame_checks = 0
+
+    @property
+    def mean_active_ratio(self) -> float:
+        return self.active_px / max(self.total_px, 1)
+
+    def compute(self, key: str, cam_frame_key: str, pkg: dict):
+        if key not in self.labels:
+            raise KeyError(f"缺少帧 {key} 的反照率分组标签")
+        stored_key, lab_cpu = self.labels[key]
+        assert stored_key == key == cam_frame_key, (
+            f"反照率标签帧号不匹配：stored={stored_key}, key={key}, cam={cam_frame_key}"
+        )
+        self.frame_checks += 1
+        self.total_steps += 1
+        mask = pkg["mask"].bool()
+        total_n = int(mask.sum().item())
+        self.total_px += total_n
+        base_color = pkg["base_color_linear_unpremultiplied"]
+        lab = lab_cpu.to(device=mask.device)
+        m = mask & (lab < 255)
+        n = int(m.sum().item())
+        if n < self.min_pixels:
+            return base_color.new_zeros(()), dict(loss=0.0, active_px=0, total_px=total_n, skipped=True)
+        # 直接使用未乘 alpha 的线性反照率（rendered_base_color），彻底断开 render_alpha 梯度。
+        A = base_color.permute(1, 2, 0)[m]
+        L = lab[m]
+        with torch.no_grad():
+            c = torch.bincount(L, minlength=self.k).to(dtype=self.cnt.dtype)
+            s = torch.zeros(self.k, 3, device=A.device, dtype=self.sum.dtype).index_add_(0, L, A.detach())
+            self.sum = self.decay * self.sum + s
+            self.cnt = self.decay * self.cnt + c
+            self.mean = self.sum / self.cnt.clamp_min(1e-3)[:, None]
+        lp = (linear_to_srgb_torch(A) - linear_to_srgb_torch(self.mean[L])).abs().mean()
+        self.active_steps += 1
+        self.active_px += n
+        return lp, dict(loss=float(lp.detach().item()), active_px=n, total_px=total_n, skipped=False)
+
+    def log(self, it: int, step: int, info: dict):
+        step_ratio = info["active_px"] / max(info["total_px"], 1)
+        means = [[round(x, 3) for x in v] for v in self.mean.tolist()]
+        print(
+            f"[albedo_group] iter={it} step={step} loss={info['loss']:.5f} "
+            f"active_px={info['active_px']}/{info['total_px']} ({step_ratio:.4f}) "
+            f"cum_ratio={self.mean_active_ratio:.4f} means={means}",
+            flush=True,
+        )
+
+
 class Stage3Trainer(stage2.Trainer):
     def __init__(self, args, **kwargs):
         super().__init__(args=args, **kwargs)
@@ -143,6 +253,25 @@ class Stage3Trainer(stage2.Trainer):
             self._oracle_albedo_total_px = torch.zeros((), dtype=torch.long, device="cuda")
             print(
                 f"[ORACLE] 已加载 {len(self.oracle_albedos)} 帧训练真值反照率：{root / 'albedo'}",
+                flush=True,
+            )
+        self.albedo_group = None
+        if args.albedo_group_labels and args.lambda_albedo_group > 0:
+            if bool(self.dataset.white_background) or not bool(torch.all(self.background == 0)):
+                raise ValueError("共享反照率约束要求黑色背景（white_background=False）")
+            expected_shapes = {}
+            for cam in self.original_train_cameras:
+                fkey = frame_key(cam.image_name_train_light)
+                shape = (int(cam.image_height), int(cam.image_width))
+                if fkey in expected_shapes and expected_shapes[fkey] != shape:
+                    raise ValueError(f"训练帧 {fkey} 分辨率不一致")
+                expected_shapes[fkey] = shape
+            self.albedo_group = AlbedoGroupConstraint(
+                Path(args.albedo_group_labels), expected_shapes, device="cuda"
+            )
+            print(
+                f"[albedo_group] 已加载 {len(self.albedo_group.labels)} 帧分组标签"
+                f"（K={self.albedo_group.k}, λ={args.lambda_albedo_group}, sha256={self.albedo_group.sha256[:12]}）",
                 flush=True,
             )
         # 参照顺序很重要，首次缓存可见性在注入联合初值之前。
@@ -224,6 +353,12 @@ class Stage3Trainer(stage2.Trainer):
         nd = compute_normal_depth_loss(pkg)
         result.terms["normal_depth"] = nd.detach()
         loss = result.total + self.args.lambda_normal_depth * nd
+        if self.albedo_group is not None:
+            ag_loss, ag_info = self.albedo_group.compute(key, frame_key(cam.image_name_train_light), pkg)
+            result.terms["albedo_group"] = ag_loss.detach()
+            loss = loss + self.args.lambda_albedo_group * ag_loss
+            if step == 1 or step % 1000 == 0 or it == self.opt.iterations:
+                self.albedo_group.log(it, step, ag_info)
         if not torch.isfinite(loss):
             raise FloatingPointError(f"第 {it} 步损失非有限")
         loss.backward()
@@ -284,6 +419,8 @@ class Stage3Trainer(stage2.Trainer):
                     f"[ORACLE] iter={it} shading_albedo_replace_ratio={ratio:.4f} ({valid}/{total})",
                     flush=True,
                 )
+        if self.albedo_group is not None:
+            self.last["albedo_group_active_ratio"] = self.albedo_group.mean_active_ratio
         with Path(self.args.model_path, "metrics.jsonl").open("a") as stream:
             stream.write(json.dumps(self.last) + "\n")
 
@@ -344,6 +481,7 @@ def main(config):
         gt_read=trainer.args.gt_read,
         oracle_normal=bool(trainer.args.oracle_normal_dir),
         oracle_albedo=bool(trainer.args.oracle_albedo_dir),
+        albedo_group=trainer.albedo_group is not None,
         bvh_rebuilds=trainer.rebuilds,
         iterations=[trainer.load_iter, trainer.opt.iterations],
         last_metrics=getattr(trainer, "last", {}),
@@ -371,6 +509,22 @@ def main(config):
         summary["oracle_albedo_replace_ratio"] = ratio
         print(
             f"[ORACLE] final shading_albedo_replace_ratio={ratio:.4f} ({valid}/{total})",
+            flush=True,
+        )
+    if trainer.albedo_group is not None:
+        ag = trainer.albedo_group
+        summary["albedo_group_labels"] = trainer.args.albedo_group_labels
+        summary["albedo_group_labels_sha256"] = ag.sha256
+        summary["lambda_albedo_group"] = float(trainer.args.lambda_albedo_group)
+        summary["albedo_group_active_ratio"] = ag.mean_active_ratio
+        summary["albedo_group_active_px"] = ag.active_px
+        summary["albedo_group_total_px"] = ag.total_px
+        summary["albedo_group_steps"] = ag.active_steps
+        summary["albedo_group_frame_checks"] = ag.frame_checks
+        summary["albedo_group_k"] = ag.k
+        print(
+            f"[albedo_group] final active_ratio={ag.mean_active_ratio:.4f} "
+            f"({ag.active_px}/{ag.total_px}), frame_checks={ag.frame_checks}",
             flush=True,
         )
     Path(trainer.args.model_path, "train_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
