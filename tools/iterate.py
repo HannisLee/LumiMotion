@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """自主迭代的两个只读工具。规则见 LIHAN/DOC/指导/自主迭代SOP.md。
 
-  python3 tools/iterate.py status                  # 每轮开头看：谁的实验、跑到哪、哪些评测完了还没判
+  python3 tools/iterate.py status                  # 每轮开头看：要不要跳过、派出去的活、各实验跑到哪
   python3 tools/iterate.py score <eval目录> ...     # 从 metrics.json 取进度指标，按 E3/R2 口径出表
 
 只读 output/ 和 LIHAN/DOC/实验/，不改任何文件，只用标准库。
@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 OUT = Path("/home/han.li/reproduce/output")
+JOBS = OUT / "派工"
 DOC = Path("/home/han.li/reproduce/LIHAN/DOC/实验")
 HOSTS = {"ushas": "38", "garuda": "40"}
 
@@ -90,7 +91,7 @@ def age(path):
 
 
 def processes(host):
-    cmd = "ps -u $(whoami) -o etime=,args= | grep -E 'run_stage3.sh|pipeline.train_stage|evaluation.run|run_[a-z0-9_]+.sh|blender .*-b' | grep -v grep"
+    cmd = "ps -u $(whoami) -o etime=,args= | grep -E 'run_stage3.sh|pipeline.train_stage|evaluation.run|run_[a-z0-9_]+.sh|blender .*-b|agy -p|codex exec' | grep -v grep"
     if socket.gethostname().split(".")[0] != host:
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", HOSTS[host], cmd]
     else:
@@ -104,7 +105,44 @@ def processes(host):
     return [line.strip() for line in done.stdout.splitlines() if "ps -u" not in line]
 
 
+def dispatched(running):
+    """派给 agy / Codex 的任务。running 是两台机器的进程，查不到的那台为 None。"""
+    lines, busy = [], 0
+    for book in sorted(JOBS.glob("*/任务书.md")):
+        job = book.parent
+        done, info = job / "agent_exitcode.txt", job / "dispatch.txt"
+        if not info.exists():
+            state = "任务书写好了，还没派"
+        elif done.exists():
+            code = done.read_text().strip()
+            state = "超时被停" if code == "124" else f"结束，退出码 {code}"
+            state += "，有交付" if (job / "交付.md").exists() else "，没有交付.md"
+            state += "，已验收" if (job / "验收.md").exists() else "，**等验收**"
+        else:
+            found = running[re.search(r"host=(\S+)", info.read_text())[1]]
+            alive = found is None or any(str(job) in line for line in found)
+            busy += alive
+            state = "在跑" if alive else "没有结束标记，进程也不在了：中断"
+        who = info.read_text().split()[0] if info.exists() else ""
+        lines.append(f"- {job.name}｜{who}｜{state}")
+    return lines, busy
+
+
 def status(days):
+    running = {host: processes(host) for host in HOSTS}
+    jobs, agents = dispatched(running)
+    mine = [d.name[:7] for d in DOC.glob("*.md") if re.search(r"^负责：自主循环", d.read_text(), re.M)]
+    work = sum(
+        "/run_stage3.sh" in line or "blender" in line.lower() or "evaluation.run" in line
+        for found in running.values() for line in found or [] if any(f"output/{i}-" in line for i in mine)
+    )
+    lost = [host for host, found in running.items() if found is None]
+    print(f"## 自主循环自己的任务：agent 在跑 {agents} 个，训练或渲染进程 {work} 个")
+    print("结论：" + ("还在跑，这轮跳过" if agents or work else "没有在跑，这轮要验收和派工"))
+    if lost:
+        print(f"注意：{'、'.join(lost)} 查不到，结论可能不准")
+    print("\n".join(jobs) or "- 还没有派过工")
+    print()
     print("## 实验文档（负责人没写的，都算别的会话或用户的，不要动）")
     now = datetime.now(timezone.utc).timestamp()
     for doc in sorted(DOC.glob("*.md")):
@@ -134,7 +172,7 @@ def status(days):
         print(f"- {run.relative_to(OUT)}：{state}")
 
     for host in HOSTS:
-        found = processes(host)
+        found = running[host]
         print(f"\n## 进程 {host}（{HOSTS[host]}）")
         if found is None:
             print("- 查不到（连接失败或超时），不能当作没有进程")
