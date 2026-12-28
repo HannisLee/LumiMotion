@@ -20,7 +20,14 @@ if grep -q '^结论：还在跑' <<< "$STATUS"; then note "跳过：$(head -n 1 
 
 # 无人值守用长期令牌（claude setup-token 生成）；没有就用普通登录，会过期
 TOKEN=$HOME/.config/lumimotion/claude_token
-[ -s "$TOKEN" ] && export CLAUDE_CODE_OAUTH_TOKEN="$(tr -d '[:space:]' < "$TOKEN")"
+if [ -s "$TOKEN" ]; then
+  KEY=$(tr -d '[:space:]' < "$TOKEN")
+  case "$KEY" in
+    sk-ant-oat*) export CLAUDE_CODE_OAUTH_TOKEN="$KEY" ;;
+    *) note "注意：claude_token 里不是令牌（应以 sk-ant-oat 开头），改用普通登录" ;;
+  esac
+  unset KEY
+fi
 USAGE=$(timeout 60 claude -p "/usage" --strict-mcp-config < /dev/null 2>/dev/null | grep -E '% used')
 
 note "开始 $T"
