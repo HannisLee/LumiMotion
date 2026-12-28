@@ -28,10 +28,11 @@ if [ -s "$TOKEN" ]; then
   esac
   unset KEY
 fi
-USAGE=$(timeout 60 claude -p "/usage" --strict-mcp-config < /dev/null 2>/dev/null | grep -E '% used')
+# 长期令牌查不到套餐额度，所以这一步走普通登录；普通登录过期后会查不到
+USAGE=$(timeout 60 env -u CLAUDE_CODE_OAUTH_TOKEN claude -p "/usage" --strict-mcp-config < /dev/null 2>/dev/null | grep -E '% used')
 
 note "开始 $T"
-{ cat tools/hourly_prompt.md; printf '\n\n## 开始时间\n%s（日本时间）\n\n## Claude 额度\n%s\n\n## 状态检查（刚刚运行的）\n%s\n' "$(date '+%F %H:%M')" "${USAGE:-没查到}" "$STATUS"; } > "$LOG/$T.prompt.md"
+{ cat tools/hourly_prompt.md; printf '\n\n## 开始时间\n%s（日本时间）\n\n## Claude 额度\n%s\n\n## 状态检查（刚刚运行的）\n%s\n' "$(date '+%F %H:%M')" "${USAGE:-没查到。按 SOP 第六节，这轮最多派 1 件}" "$STATUS"; } > "$LOG/$T.prompt.md"
 # 不加载 MCP：无人值守时用不到 Slack、邮件等外部工具。auto 模式下需要人批准的操作会被拒绝。
 timeout "${ROUND_LIMIT:-50m}" claude -p -n "自主迭代 $T" --model claude-opus-5-6 --permission-mode auto --permission-prompts none \
   --strict-mcp-config --output-format json < "$LOG/$T.prompt.md" > "$LOG/$T.json" 2> "$LOG/$T.err" 9>&-
