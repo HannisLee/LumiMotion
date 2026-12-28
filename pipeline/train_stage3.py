@@ -25,6 +25,25 @@ from .sampling import SunSampler, update_bvh
 from .shading import Shading
 
 
+def load_gt_normal(root: Path, key: str, height: int, width: int) -> torch.Tensor:
+    """【ORACLE】读取单帧世界系真值法线（Normal 通道组），缩放后重新归一化；无效像素置零。"""
+    import cv2
+    import pyexr
+
+    path = root / "normal_exr" / f"normal_{key}.exr"
+    if not path.is_file():
+        raise FileNotFoundError(f"缺少训练帧真值法线：{path}")
+    nrm = np.asarray(pyexr.open(str(path)).get("Normal"), dtype=np.float64)
+    if nrm.ndim != 3 or nrm.shape[2] != 3:
+        raise ValueError(f"真值法线通道异常：{path} shape={nrm.shape}")
+    nrm = np.where(np.isfinite(nrm), nrm, 0.0)
+    if nrm.shape[:2] != (height, width):
+        nrm = cv2.resize(nrm, (width, height), interpolation=cv2.INTER_AREA)
+    norm = np.linalg.norm(nrm, axis=-1, keepdims=True)
+    nrm = np.where(norm > 0.5, nrm / np.maximum(norm, 1e-12), 0.0)
+    return torch.from_numpy(nrm.astype(np.float32))
+
+
 class Stage3Trainer(stage2.Trainer):
     def __init__(self, args, **kwargs):
         super().__init__(args=args, **kwargs)
@@ -47,6 +66,26 @@ class Stage3Trainer(stage2.Trainer):
         setup_material(self.gaussians, args)
         self.rebuilds = 0
         self.current_phase = None
+        self.oracle_normals = None
+        self._oracle_valid_px = None
+        self._oracle_total_px = None
+        if args.oracle_normal_dir:
+            root = Path(args.oracle_normal_dir)
+            self.oracle_normals = {}
+            for cam in self.original_train_cameras:
+                key = frame_key(cam.image_name_train_light)
+                h, w = int(cam.image_height), int(cam.image_width)
+                if key in self.oracle_normals:
+                    if tuple(self.oracle_normals[key].shape[:2]) != (h, w):
+                        raise ValueError(f"训练帧 {key} 分辨率不一致")
+                    continue
+                self.oracle_normals[key] = load_gt_normal(root, key, h, w)
+            self._oracle_valid_px = torch.zeros((), dtype=torch.long, device="cuda")
+            self._oracle_total_px = torch.zeros((), dtype=torch.long, device="cuda")
+            print(
+                f"[ORACLE] 已加载 {len(self.oracle_normals)} 帧训练真值法线：{root / 'normal_exr'}",
+                flush=True,
+            )
         # 参照顺序很重要，首次缓存可见性在注入联合初值之前。
         self.sampler = SunSampler(self)
         if args.joint_init_npz:
@@ -93,6 +132,7 @@ class Stage3Trainer(stage2.Trainer):
             )
         self.rebuilds += update_bvh(g, d, step, self.args.dynamic_bvh_rebuild_every, changed or refresh)
         self.opt.train_ray = True
+        shading_normal = None if self.oracle_normals is None else self.oracle_normals[key]
         pkg = render_ir(
             viewpoint_camera=cam,
             pc=g,
@@ -109,7 +149,11 @@ class Stage3Trainer(stage2.Trainer):
             directional_lights=self.sun_lights(key),
             pixel_weights=weights,
             shading=shading,
+            shading_normal=shading_normal,
         )
+        if self.oracle_normals is not None:
+            self._oracle_valid_px += pkg["oracle_normal_valid_px"]
+            self._oracle_total_px += pkg["oracle_normal_total_px"]
         self.iters_only_diffuse_counter += 1
         image = pkg["render"] if self.iters_only_diffuse_counter > self.iters_only_diffuse else pkg["diffuse"]
         result = self.stage2_loss.compute(self, pkg, cam.original_image_train_light.cuda(), image)
@@ -156,6 +200,16 @@ class Stage3Trainer(stage2.Trainer):
             sun_intensity=float(self.env_light.mixed_log_intensity.exp()),
             bvh_rebuilds=self.rebuilds,
         )
+        if self.oracle_normals is not None:
+            valid = int(self._oracle_valid_px.item())
+            total = int(self._oracle_total_px.item())
+            ratio = valid / max(total, 1)
+            self.last["oracle_normal_replace_ratio"] = ratio
+            if it == self.load_iter + 100 or it % 1000 == 0 or it == self.opt.iterations:
+                print(
+                    f"[ORACLE] iter={it} shading_normal_replace_ratio={ratio:.4f} ({valid}/{total})",
+                    flush=True,
+                )
         with Path(self.args.model_path, "metrics.jsonl").open("a") as stream:
             stream.write(json.dumps(self.last) + "\n")
 
@@ -214,11 +268,24 @@ def main(config):
     summary = dict(
         dataset=trainer.args.dataset_tag,
         gt_read=trainer.args.gt_read,
+        oracle_normal=bool(trainer.args.oracle_normal_dir),
         bvh_rebuilds=trainer.rebuilds,
         iterations=[trainer.load_iter, trainer.opt.iterations],
         last_metrics=getattr(trainer, "last", {}),
         wall_seconds=time.monotonic() - start,
     )
+    if trainer.args.oracle_normal_dir:
+        valid = int(trainer._oracle_valid_px.item())
+        total = int(trainer._oracle_total_px.item())
+        ratio = valid / max(total, 1)
+        summary["oracle_normal_dir"] = trainer.args.oracle_normal_dir
+        summary["oracle_normal_valid_px"] = valid
+        summary["oracle_normal_total_px"] = total
+        summary["oracle_normal_replace_ratio"] = ratio
+        print(
+            f"[ORACLE] final shading_normal_replace_ratio={ratio:.4f} ({valid}/{total})",
+            flush=True,
+        )
     Path(trainer.args.model_path, "train_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
 

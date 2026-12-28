@@ -11,6 +11,7 @@ import yaml
 
 
 SUN_DEFAULTS = {"sun_angular_radius_deg": 0.0, "sun_disk_samples": 512}
+OPTIONAL_DEFAULTS = {**SUN_DEFAULTS, "oracle_normal_dir": ""}
 
 
 def runtime():
@@ -31,8 +32,8 @@ def config_args():
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--set", nargs="+", default=[], action="extend", metavar="键=值")
     args = parser.parse_args()
-    # 旧 YAML 也允许通过 --set 打开圆盘灯。
-    config = {**SUN_DEFAULTS, **yaml.safe_load(args.config.read_text())}
+    # 旧 YAML 也允许通过 --set 打开圆盘灯或真值法线。
+    config = {**OPTIONAL_DEFAULTS, **yaml.safe_load(args.config.read_text())}
     for item in args.set:
         key, sep, value = item.partition("=")
         if not sep or key not in config:
@@ -50,7 +51,7 @@ def architecture(parent):
 
 
 def configure(parser, config):
-    for key, default in SUN_DEFAULTS.items():
+    for key, default in OPTIONAL_DEFAULTS.items():
         config.setdefault(key, default)
     fixed = dict(
         arm="E2",
@@ -93,6 +94,7 @@ def configure(parser, config):
         "sun_is_sigma_deg": float,
         "sun_angular_radius_deg": float,
         "sun_disk_samples": int,
+        "oracle_normal_dir": str,
         "is_refresh_every": int,
         "rot_lr": float,
         "lambda_normal_depth": float,
@@ -125,6 +127,15 @@ def configure(parser, config):
     oracle = config["arm_role"] == "oracle_light"
     if oracle and "ORACLE" not in str(Path(config["model_path"]).absolute()):
         parser.error("使用真值灯方向时，输出路径必须含 ORACLE")
+    if config["oracle_normal_dir"]:
+        if not oracle:
+            parser.error("使用真值法线时，arm_role 必须为 oracle_light")
+        if "ORACLE" not in str(Path(config["model_path"]).absolute()):
+            parser.error("使用真值法线时，输出路径必须含 ORACLE")
+        normal_root = Path(config["oracle_normal_dir"]).resolve()
+        if not (normal_root / "normal_exr").is_dir():
+            parser.error(f"真值法线目录不存在：{normal_root / 'normal_exr'}")
+        config["oracle_normal_dir"] = str(normal_root)
     if not (
         0 < config["rough_init"] < 1
         and 0 <= config["sun_is_beta"] <= 1

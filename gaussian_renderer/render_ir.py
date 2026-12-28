@@ -23,6 +23,19 @@ import torch.nn.functional as F
 import nvdiffrast.torch as dr
 
 
+def apply_shading_normal(normal_map: torch.Tensor, shading_normal: torch.Tensor):
+    """用外部着色法线替换有效像素（有限且模长 > 0.5），无效像素回退到学到的 normal_map。"""
+    sn = shading_normal.to(device=normal_map.device, dtype=normal_map.dtype)
+    if sn.shape != normal_map.shape:
+        raise ValueError(f"shading_normal 形状 {tuple(sn.shape)} 与 normal_map {tuple(normal_map.shape)} 不匹配")
+    finite = torch.isfinite(sn).all(dim=-1, keepdim=True)
+    safe_sn = torch.where(finite, sn, torch.zeros_like(sn))
+    norm = safe_sn.norm(dim=-1, keepdim=True)
+    valid = finite & (norm > 0.5)
+    replaced = torch.where(valid, safe_sn / norm.clamp_min(1e-12), normal_map)
+    return replaced, valid[..., 0]
+
+
 def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
               d_xyz, d_rotation, d_scaling, d_opacity=None, d_color=None, scaling_modifier=1.0,
               override_color=None, random_bg_color=False, detach_xyz=False,
@@ -30,7 +43,7 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
               d_rotation_bias=None, depth_filtering=False, raster_settings_override=None, opt=None,
               training=False, relight=False, env_light=None, base_color_scale=None, material_only=False, rot_env_x=None,
               colmap_transform=False, override_dirs=None, skip_tracer=False, directional_lights=None,
-              pixel_weights=None, shading=None):
+              pixel_weights=None, shading=None, shading_normal=None):
     """
     Render the scene. 
 
@@ -233,6 +246,9 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
     normal_map = render_normal.permute(1, 2, 0)
     normal_map = normal_map / render_alpha.permute(1, 2, 0).clamp_min(1e-6)
     normal_map = F.normalize(normal_map, dim=-1)
+    shading_normal_valid = None
+    if shading_normal is not None:
+        normal_map, shading_normal_valid = apply_shading_normal(normal_map, shading_normal)
 
     # rendered_base_color, rendered_roughness = rendered_features.split([3, 1], dim=0)
     if base_color_scale is not None:
@@ -369,6 +385,9 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
         'surf_normal': surf_normal,
         "ray_light_direct": light_direct
     }
+    if shading_normal_valid is not None:
+        results["oracle_normal_valid_px"] = shading_normal_valid[mask].sum()
+        results["oracle_normal_total_px"] = mask.sum()
 
     if opt is not None and training and opt.train_ray:
         alpha = render_alpha.permute(1, 2, 0)[mask]
