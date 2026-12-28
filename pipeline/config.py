@@ -10,6 +10,9 @@ import sys
 import yaml
 
 
+SUN_DEFAULTS = {"sun_angular_radius_deg": 0.0, "sun_disk_samples": 512}
+
+
 def runtime():
     prefix = Path(sys.prefix)
     os.environ.setdefault("CUDA_HOME", str(prefix))
@@ -28,7 +31,8 @@ def config_args():
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--set", nargs="+", default=[], action="extend", metavar="键=值")
     args = parser.parse_args()
-    config = yaml.safe_load(args.config.read_text())
+    # 旧 YAML 也允许通过 --set 打开圆盘灯。
+    config = {**SUN_DEFAULTS, **yaml.safe_load(args.config.read_text())}
     for item in args.set:
         key, sep, value = item.partition("=")
         if not sep or key not in config:
@@ -46,6 +50,8 @@ def architecture(parent):
 
 
 def configure(parser, config):
+    for key, default in SUN_DEFAULTS.items():
+        config.setdefault(key, default)
     fixed = dict(
         arm="E2",
         env_spec="ss",
@@ -85,6 +91,8 @@ def configure(parser, config):
         "env_rough_detach": bool,
         "sun_is_beta": float,
         "sun_is_sigma_deg": float,
+        "sun_angular_radius_deg": float,
+        "sun_disk_samples": int,
         "is_refresh_every": int,
         "rot_lr": float,
         "lambda_normal_depth": float,
@@ -102,11 +110,16 @@ def configure(parser, config):
             parser.error(f"参照路径要求 {key}={expected}")
     if set(config) != set(options) | set(fixed):
         parser.error(f"配置字段不匹配 {set(config) ^ (set(options) | set(fixed))}")
+    radius = config["sun_angular_radius_deg"]
+    if type(radius) not in (int, float) or not 0 <= radius <= 30:
+        parser.error("sun_angular_radius_deg 应在 0 到 30 度之间")
     for key, kind in options.items():
         if kind is float:
             config[key] = float(config[key])
         if type(config[key]) is not kind:
             parser.error(f"{key} 应为 {kind.__name__}")
+    if config["sun_disk_samples"] < 1:
+        parser.error("sun_disk_samples 必须是正整数")
     if config["arm_role"] not in ("estimated_light", "oracle_light"):
         parser.error("arm_role 只能是 estimated_light 或 oracle_light")
     oracle = config["arm_role"] == "oracle_light"

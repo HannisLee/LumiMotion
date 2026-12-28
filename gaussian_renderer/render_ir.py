@@ -468,7 +468,7 @@ def rendering_equation(base_color, roughness, normals, position, viewdirs, pc, p
                        rotation=None, opacity=None, **kwargs):
     if kwargs.get('directional_lights') is not None and envlight is not None:
         # 原生统一混合光：EnvLight 半球积分（含 BVH V_env，间接光按 pipe.wo_indirect）
-        # 与 SUN delta 直射（1-ray BVH V_sun，强制不重复 SH 间接项）在线性辐亮度相加。
+        # 与 SUN 直射（1-ray BVH V_sun，强制不重复 SH 间接项）在线性辐亮度相加。
         # 前向与 1107/1115 snapshot 的 stage3_el_eldl_mixed 包装逐项一致。
         environment = dict(kwargs)
         environment['directional_lights'] = None
@@ -625,7 +625,7 @@ def rendering_equation_directional(base_color, roughness, normals, position, vie
                                   lights, training=False, relight=False, camera_center=None,
                                   xyz=None, scales=None, sh_features=None, rotation=None, opacity=None,
                                   skip_tracer=False, force_no_indirect=False, shading=None):
-    """SUN是离散delta光源：直接求和BRDF×辐照度×cos×透射率，不做半球面积加权。"""
+    """SUN 直射：BRDF（可选圆盘平均）×辐照度×中心 cos×中心透射率。"""
     directions, irradiances = lights
     directions = directions.to(device=normals.device, dtype=normals.dtype)
     irradiances = irradiances.to(device=normals.device, dtype=normals.dtype)
@@ -651,7 +651,7 @@ def rendering_equation_directional(base_color, roughness, normals, position, vie
     cosine = (normals[:, None] * incident).sum(-1, keepdim=True).clamp_min(0)
     transport = irradiances[None] * visibility * cosine
     diffuse = (base_color[:, None] / math.pi * transport).sum(1)
-    ggx = GGX_specular if shading is None else shading.ggx
+    ggx = GGX_specular if shading is None else shading.sun_ggx
     specular = (ggx(normals, viewdirs, incident, roughness, fresnel=.04) * transport).sum(1)
     local_mean = torch.zeros_like(base_color)
     # 保留原生Stage1 SH间接光近似；转灯时仍是来源照明的近似，可用wo_indirect_relight关闭。
