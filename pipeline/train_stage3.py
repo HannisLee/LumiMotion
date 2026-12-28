@@ -44,6 +44,45 @@ def load_gt_normal(root: Path, key: str, height: int, width: int) -> torch.Tenso
     return torch.from_numpy(nrm.astype(np.float32))
 
 
+def _srgb_to_linear_np(srgb: np.ndarray) -> np.ndarray:
+    x = np.clip(np.asarray(srgb, dtype=np.float64), 0.0, 1.0)
+    return np.where(x <= 0.04045, x / 12.92, np.power((x + 0.055) / 1.055, 2.4))
+
+
+def read_gt_albedo_png(path: Path, height: int, width: int):
+    """【ORACLE】读取 16-bit/8-bit sRGB Albedo PNG，转线性后按 alpha 预乘 AREA 缩小再除回 alpha。"""
+    import cv2
+
+    if not path.is_file():
+        raise FileNotFoundError(f"缺少训练帧真值反照率：{path}")
+    raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if raw is None or raw.ndim != 3 or raw.shape[2] != 4:
+        raise ValueError(f"真值反照率读取失败或缺少 alpha 通道：{path} shape={None if raw is None else raw.shape}")
+    scale = 65535.0 if raw.dtype == np.uint16 else 255.0
+    srgb = raw[..., [2, 1, 0]].astype(np.float64) / scale
+    alpha = raw[..., 3].astype(np.float64) / scale
+    lin = _srgb_to_linear_np(srgb)
+    premul = lin * alpha[..., None]
+    if premul.shape[:2] != (height, width):
+        premul_ds = cv2.resize(premul, (width, height), interpolation=cv2.INTER_AREA)
+        alpha_ds = cv2.resize(alpha, (width, height), interpolation=cv2.INTER_AREA)
+    else:
+        premul_ds = premul
+        alpha_ds = alpha
+    albedo_lin = np.zeros_like(premul_ds)
+    valid = alpha_ds > 1e-6
+    np.divide(premul_ds, alpha_ds[..., None], out=albedo_lin, where=valid[..., None])
+    return np.clip(albedo_lin, 0.0, 1.0).astype(np.float32), alpha_ds.astype(np.float32)
+
+
+def load_gt_albedo(root: Path, key: str, height: int, width: int) -> torch.Tensor:
+    """【ORACLE】读取单帧线性真值反照率；无效像素（alpha <= 0.5）标成 NaN，着色时回退到学到的反照率。"""
+    albedo_lin, alpha_ds = read_gt_albedo_png(root / "albedo" / f"albedo_{key}.png", height, width)
+    albedo_lin = albedo_lin.copy()
+    albedo_lin[alpha_ds <= 0.5] = np.nan
+    return torch.from_numpy(albedo_lin)
+
+
 class Stage3Trainer(stage2.Trainer):
     def __init__(self, args, **kwargs):
         super().__init__(args=args, **kwargs)
@@ -84,6 +123,26 @@ class Stage3Trainer(stage2.Trainer):
             self._oracle_total_px = torch.zeros((), dtype=torch.long, device="cuda")
             print(
                 f"[ORACLE] 已加载 {len(self.oracle_normals)} 帧训练真值法线：{root / 'normal_exr'}",
+                flush=True,
+            )
+        self.oracle_albedos = None
+        self._oracle_albedo_valid_px = None
+        self._oracle_albedo_total_px = None
+        if args.oracle_albedo_dir:
+            root = Path(args.oracle_albedo_dir)
+            self.oracle_albedos = {}
+            for cam in self.original_train_cameras:
+                key = frame_key(cam.image_name_train_light)
+                h, w = int(cam.image_height), int(cam.image_width)
+                if key in self.oracle_albedos:
+                    if tuple(self.oracle_albedos[key].shape[:2]) != (h, w):
+                        raise ValueError(f"训练帧 {key} 分辨率不一致")
+                    continue
+                self.oracle_albedos[key] = load_gt_albedo(root, key, h, w)
+            self._oracle_albedo_valid_px = torch.zeros((), dtype=torch.long, device="cuda")
+            self._oracle_albedo_total_px = torch.zeros((), dtype=torch.long, device="cuda")
+            print(
+                f"[ORACLE] 已加载 {len(self.oracle_albedos)} 帧训练真值反照率：{root / 'albedo'}",
                 flush=True,
             )
         # 参照顺序很重要，首次缓存可见性在注入联合初值之前。
@@ -133,6 +192,7 @@ class Stage3Trainer(stage2.Trainer):
         self.rebuilds += update_bvh(g, d, step, self.args.dynamic_bvh_rebuild_every, changed or refresh)
         self.opt.train_ray = True
         shading_normal = None if self.oracle_normals is None else self.oracle_normals[key]
+        shading_albedo = None if self.oracle_albedos is None else self.oracle_albedos[key]
         pkg = render_ir(
             viewpoint_camera=cam,
             pc=g,
@@ -150,10 +210,14 @@ class Stage3Trainer(stage2.Trainer):
             pixel_weights=weights,
             shading=shading,
             shading_normal=shading_normal,
+            shading_albedo=shading_albedo,
         )
         if self.oracle_normals is not None:
             self._oracle_valid_px += pkg["oracle_normal_valid_px"]
             self._oracle_total_px += pkg["oracle_normal_total_px"]
+        if self.oracle_albedos is not None:
+            self._oracle_albedo_valid_px += pkg["oracle_albedo_valid_px"]
+            self._oracle_albedo_total_px += pkg["oracle_albedo_total_px"]
         self.iters_only_diffuse_counter += 1
         image = pkg["render"] if self.iters_only_diffuse_counter > self.iters_only_diffuse else pkg["diffuse"]
         result = self.stage2_loss.compute(self, pkg, cam.original_image_train_light.cuda(), image)
@@ -208,6 +272,16 @@ class Stage3Trainer(stage2.Trainer):
             if it == self.load_iter + 100 or it % 1000 == 0 or it == self.opt.iterations:
                 print(
                     f"[ORACLE] iter={it} shading_normal_replace_ratio={ratio:.4f} ({valid}/{total})",
+                    flush=True,
+                )
+        if self.oracle_albedos is not None:
+            valid = int(self._oracle_albedo_valid_px.item())
+            total = int(self._oracle_albedo_total_px.item())
+            ratio = valid / max(total, 1)
+            self.last["oracle_albedo_replace_ratio"] = ratio
+            if it == self.load_iter + 100 or it % 1000 == 0 or it == self.opt.iterations:
+                print(
+                    f"[ORACLE] iter={it} shading_albedo_replace_ratio={ratio:.4f} ({valid}/{total})",
                     flush=True,
                 )
         with Path(self.args.model_path, "metrics.jsonl").open("a") as stream:
@@ -269,6 +343,7 @@ def main(config):
         dataset=trainer.args.dataset_tag,
         gt_read=trainer.args.gt_read,
         oracle_normal=bool(trainer.args.oracle_normal_dir),
+        oracle_albedo=bool(trainer.args.oracle_albedo_dir),
         bvh_rebuilds=trainer.rebuilds,
         iterations=[trainer.load_iter, trainer.opt.iterations],
         last_metrics=getattr(trainer, "last", {}),
@@ -284,6 +359,18 @@ def main(config):
         summary["oracle_normal_replace_ratio"] = ratio
         print(
             f"[ORACLE] final shading_normal_replace_ratio={ratio:.4f} ({valid}/{total})",
+            flush=True,
+        )
+    if trainer.args.oracle_albedo_dir:
+        valid = int(trainer._oracle_albedo_valid_px.item())
+        total = int(trainer._oracle_albedo_total_px.item())
+        ratio = valid / max(total, 1)
+        summary["oracle_albedo_dir"] = trainer.args.oracle_albedo_dir
+        summary["oracle_albedo_valid_px"] = valid
+        summary["oracle_albedo_total_px"] = total
+        summary["oracle_albedo_replace_ratio"] = ratio
+        print(
+            f"[ORACLE] final shading_albedo_replace_ratio={ratio:.4f} ({valid}/{total})",
             flush=True,
         )
     Path(trainer.args.model_path, "train_summary.json").write_text(json.dumps(summary, indent=2) + "\n")

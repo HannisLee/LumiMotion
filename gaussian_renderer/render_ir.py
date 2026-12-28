@@ -36,6 +36,28 @@ def apply_shading_normal(normal_map: torch.Tensor, shading_normal: torch.Tensor)
     return replaced, valid[..., 0]
 
 
+def apply_shading_albedo(base_color_map: torch.Tensor, shading_albedo, valid_mask: torch.Tensor = None):
+    """用外部线性着色反照率替换有效像素，无效像素（NaN/非有限或掩码为假）回退到学到的 base_color_map。"""
+    if isinstance(shading_albedo, (tuple, list)):
+        if len(shading_albedo) != 2:
+            raise ValueError("shading_albedo 二元组须为 (albedo, valid_mask)")
+        shading_albedo, pair_mask = shading_albedo
+        if valid_mask is None:
+            valid_mask = pair_mask
+    sa = shading_albedo.to(device=base_color_map.device, dtype=base_color_map.dtype)
+    if sa.shape != base_color_map.shape:
+        raise ValueError(f"shading_albedo 形状 {tuple(sa.shape)} 与 base_color_map {tuple(base_color_map.shape)} 不匹配")
+    valid = torch.isfinite(sa).all(dim=-1, keepdim=True)
+    if valid_mask is not None:
+        vm = valid_mask.to(device=base_color_map.device, dtype=torch.bool)
+        if vm.shape != base_color_map.shape[:2]:
+            raise ValueError(f"shading_albedo 掩码形状 {tuple(vm.shape)} 与 {tuple(base_color_map.shape[:2])} 不匹配")
+        valid = valid & vm[..., None]
+    safe_sa = torch.where(valid, sa, torch.zeros_like(sa)).clamp(0.0, 1.0)
+    replaced = torch.where(valid, safe_sa, base_color_map)
+    return replaced, valid[..., 0]
+
+
 def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
               d_xyz, d_rotation, d_scaling, d_opacity=None, d_color=None, scaling_modifier=1.0,
               override_color=None, random_bg_color=False, detach_xyz=False,
@@ -43,7 +65,7 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
               d_rotation_bias=None, depth_filtering=False, raster_settings_override=None, opt=None,
               training=False, relight=False, env_light=None, base_color_scale=None, material_only=False, rot_env_x=None,
               colmap_transform=False, override_dirs=None, skip_tracer=False, directional_lights=None,
-              pixel_weights=None, shading=None, shading_normal=None):
+              pixel_weights=None, shading=None, shading_normal=None, shading_albedo=None):
     """
     Render the scene. 
 
@@ -316,8 +338,12 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
     rays_d = viewpoint_camera.rays_d_hw
     w_o = -rays_d
 
+    shading_albedo_valid = None
     if training:
-        render_results = rendering_equation(rendered_base_color.permute(1, 2, 0)[mask],
+        shading_base_color = rendered_base_color.permute(1, 2, 0)
+        if shading_albedo is not None:
+            shading_base_color, shading_albedo_valid = apply_shading_albedo(shading_base_color, shading_albedo)
+        render_results = rendering_equation(shading_base_color[mask],
                                             rendered_roughness.permute(1, 2, 0)[mask],
                                             normal_map[mask], points[mask], w_o[mask], pc,
                                             pipe=pipe, training=training, relight=relight,
@@ -388,6 +414,9 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
     if shading_normal_valid is not None:
         results["oracle_normal_valid_px"] = shading_normal_valid[mask].sum()
         results["oracle_normal_total_px"] = mask.sum()
+    if shading_albedo_valid is not None:
+        results["oracle_albedo_valid_px"] = shading_albedo_valid[mask].sum()
+        results["oracle_albedo_total_px"] = mask.sum()
 
     if opt is not None and training and opt.train_ray:
         alpha = render_alpha.permute(1, 2, 0)[mask]

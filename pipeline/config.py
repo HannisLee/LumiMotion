@@ -11,7 +11,7 @@ import yaml
 
 
 SUN_DEFAULTS = {"sun_angular_radius_deg": 0.0, "sun_disk_samples": 512}
-OPTIONAL_DEFAULTS = {**SUN_DEFAULTS, "oracle_normal_dir": ""}
+OPTIONAL_DEFAULTS = {**SUN_DEFAULTS, "oracle_normal_dir": "", "oracle_albedo_dir": ""}
 
 
 def runtime():
@@ -95,6 +95,7 @@ def configure(parser, config):
         "sun_angular_radius_deg": float,
         "sun_disk_samples": int,
         "oracle_normal_dir": str,
+        "oracle_albedo_dir": str,
         "is_refresh_every": int,
         "rot_lr": float,
         "lambda_normal_depth": float,
@@ -136,6 +137,15 @@ def configure(parser, config):
         if not (normal_root / "normal_exr").is_dir():
             parser.error(f"真值法线目录不存在：{normal_root / 'normal_exr'}")
         config["oracle_normal_dir"] = str(normal_root)
+    if config["oracle_albedo_dir"]:
+        if not oracle:
+            parser.error("使用真值反照率时，arm_role 必须为 oracle_light")
+        if "ORACLE" not in str(Path(config["model_path"]).absolute()):
+            parser.error("使用真值反照率时，输出路径必须含 ORACLE")
+        albedo_root = Path(config["oracle_albedo_dir"]).resolve()
+        if not (albedo_root / "albedo").is_dir():
+            parser.error(f"真值反照率目录不存在：{albedo_root / 'albedo'}")
+        config["oracle_albedo_dir"] = str(albedo_root)
     if not (
         0 < config["rough_init"] < 1
         and 0 <= config["sun_is_beta"] <= 1
