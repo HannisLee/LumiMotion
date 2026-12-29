@@ -16,6 +16,7 @@ OPTIONAL_DEFAULTS = {
     **SUN_DEFAULTS,
     "oracle_normal_dir": "",
     "oracle_albedo_dir": "",
+    "oracle_env_dir": "",
     "albedo_group_labels": "",
     "lambda_albedo_group": 0.0,
 }
@@ -103,6 +104,7 @@ def configure(parser, config):
         "sun_disk_samples": int,
         "oracle_normal_dir": str,
         "oracle_albedo_dir": str,
+        "oracle_env_dir": str,
         "albedo_group_labels": str,
         "lambda_albedo_group": float,
         "is_refresh_every": int,
@@ -158,6 +160,15 @@ def configure(parser, config):
         if not (albedo_root / "albedo").is_dir():
             parser.error(f"真值反照率目录不存在：{albedo_root / 'albedo'}")
         config["oracle_albedo_dir"] = str(albedo_root)
+    if config["oracle_env_dir"]:
+        if not oracle:
+            parser.error("使用真值环境光时，arm_role 必须为 oracle_light")
+        if "ORACLE" not in str(Path(config["model_path"]).absolute()):
+            parser.error("使用真值环境光时，输出路径必须含 ORACLE")
+        env_root = Path(config["oracle_env_dir"]).resolve()
+        if not (env_root / "environment.json").is_file() or not (env_root / "lights.json").is_file():
+            parser.error(f"真值环境光目录缺少 environment.json 或 lights.json：{env_root}")
+        config["oracle_env_dir"] = str(env_root)
     has_ag_labels = bool(config["albedo_group_labels"])
     has_ag_lambda = config["lambda_albedo_group"] > 0.0
     if has_ag_labels != has_ag_lambda:

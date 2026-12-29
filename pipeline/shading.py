@@ -26,9 +26,23 @@ def disk_directions(centers, radius_deg, samples):
     return (1 - h) * centers[:, None] + (h * (2 - h)).sqrt() * radial
 
 
+def disk_directions_per_ray(centers, radius_rad, samples):
+    """逐着色点、逐灯的球冠采样方向。centers: [..., 3], radius_rad: [...] -> [..., samples, 3]。"""
+    u, v = tangent_basis(centers)
+    i = torch.arange(samples, dtype=centers.dtype, device=centers.device)
+    height = 2.0 * torch.sin(radius_rad * 0.5).square()
+    h = height[..., None] * ((i + 0.5) / samples)
+    phi = i * (math.pi * (3.0 - math.sqrt(5.0)))
+    radial = phi.cos()[:, None] * u[..., None, :] + phi.sin()[:, None] * v[..., None, :]
+    sin_t = torch.where(h > 0.0, (h * (2.0 - h)).clamp_min(1e-24).sqrt(), torch.zeros_like(h))
+    return (1.0 - h[..., None]) * centers[..., None, :] + sin_t[..., None] * radial
+
+
 # 每块最多算多少个 法线 × 灯 × 采样点。分块只切法线，保留每个像素的归约顺序。
 # 2^22 约占 360 MiB 显存；块太小会慢十倍以上。
 DISK_PAIR_BUDGET = 2**22
+# 逐像素方向的点光圆盘需要额外保存 [B, K*S, 3] 方向张量，采用更小块预算以控显存。
+POINT_DISK_PAIR_BUDGET = 2**19
 
 
 def build_linear_mips(env):
@@ -115,6 +129,31 @@ class Shading:
             sl = slice(start, start + chunk)
             args = normals[sl], viewdirs[sl], roughness[sl], dirs
             # 反传时按块重算，避免所有块的 GGX 中间量同时留在显存里。
+            if torch.is_grad_enabled():
+                parts.append(checkpoint(average, *args, use_reentrant=False, preserve_rng_state=False))
+            else:
+                parts.append(average(*args))
+        return torch.cat(parts)
+
+    def point_ggx(self, normals, viewdirs, incident, radius_rad, roughness, fresnel):
+        """逐像素方向与角半径的点光圆盘 GGX（分块并用 checkpoint 控显存）。"""
+        if self.samples <= 1 or bool((radius_rad <= 0).all()):
+            return self.ggx(normals, viewdirs, incident, roughness, fresnel)
+
+        num_lights = incident.shape[1]
+        chunk = max(1, POINT_DISK_PAIR_BUDGET // (num_lights * self.samples))
+
+        def average(n, v, r, inc, rad):
+            dirs = disk_directions_per_ray(inc, rad, self.samples).flatten(1, 2)
+            brdf = self.ggx(n, v, dirs, r, fresnel)
+            return brdf.unflatten(1, (num_lights, self.samples)).mean(2)
+
+        if len(normals) <= chunk and not torch.is_grad_enabled():
+            return average(normals, viewdirs, roughness, incident, radius_rad)
+        parts = []
+        for start in range(0, len(normals), chunk):
+            sl = slice(start, start + chunk)
+            args = normals[sl], viewdirs[sl], roughness[sl], incident[sl], radius_rad[sl]
             if torch.is_grad_enabled():
                 parts.append(checkpoint(average, *args, use_reentrant=False, preserve_rng_state=False))
             else:

@@ -84,6 +84,118 @@ def load_gt_albedo(root: Path, key: str, height: int, width: int) -> torch.Tenso
     return torch.from_numpy(albedo_lin)
 
 
+def load_oracle_env(root: Path) -> dict:
+    """【ORACLE】读取 environment.json 与 lights.json，校验无背景贴图且各帧恰好两盏相同参数的 POINT 点光。"""
+    root = Path(root).resolve()
+    env_path = root / "environment.json"
+    lights_path = root / "lights.json"
+    if not env_path.is_file() or not lights_path.is_file():
+        raise FileNotFoundError(f"真值环境光目录缺少 environment.json 或 lights.json：{root}")
+
+    env_data = json.loads(env_path.read_text())
+    if env_data.get("background_texture"):
+        raise ValueError(f"oracle_env 不支持带背景贴图的环境：{env_data.get('background_texture')}")
+    bg_rgba = env_data.get("background_color_linear_rgba")
+    strength = env_data.get("strength")
+    if (
+        not isinstance(bg_rgba, (list, tuple))
+        or len(bg_rgba) < 3
+        or strength is None
+        or not math.isfinite(float(strength))
+        or float(strength) <= 0.0
+    ):
+        raise ValueError(f"environment.json 背景颜色或强度异常：{env_path}")
+    bg_radiance = [float(bg_rgba[c]) * float(strength) for c in range(3)]
+    if not all(math.isfinite(x) and x > 0.0 for x in bg_radiance):
+        raise ValueError(f"environment.json 背景辐亮度须为有限正数：{bg_radiance}")
+
+    lights_data = json.loads(lights_path.read_text())
+    frame_keys = sorted(k for k in lights_data.keys() if str(k).isdigit())
+    if not frame_keys:
+        raise ValueError(f"lights.json 中没有有效帧记录：{lights_path}")
+
+    ref = None
+    for fkey in frame_keys:
+        lights_dict = lights_data[fkey].get("lights")
+        if not isinstance(lights_dict, dict):
+            raise ValueError(f"lights.json 帧 {fkey} 缺少 lights 字段")
+        pts = {name: rec for name, rec in lights_dict.items() if rec.get("source_type") == "POINT"}
+        if len(pts) != 2:
+            raise ValueError(f"lights.json 帧 {fkey} 需要恰好 2 盏 POINT 点光，实际为 {len(pts)}")
+        parsed = {}
+        for name in sorted(pts):
+            rec = pts[name]
+            pos = rec.get("light_pos_world")
+            rgb = rec.get("light_rgb")
+            intensity = rec.get("intensity")
+            radius = rec.get("radius")
+            if (
+                not isinstance(pos, (list, tuple))
+                or len(pos) != 3
+                or not isinstance(rgb, (list, tuple))
+                or len(rgb) != 3
+                or intensity is None
+                or radius is None
+            ):
+                raise ValueError(f"lights.json 帧 {fkey} 点光 {name} 缺少必要字段")
+            pos_f = [float(x) for x in pos]
+            rgb_f = [float(x) for x in rgb]
+            inten_f = float(intensity)
+            rad_f = float(radius)
+            if (
+                not all(math.isfinite(x) for x in pos_f)
+                or not all(math.isfinite(x) and x >= 0.0 for x in rgb_f)
+                or not math.isfinite(inten_f)
+                or inten_f < 0.0
+                or not math.isfinite(rad_f)
+                or rad_f < 0.0
+            ):
+                raise ValueError(f"lights.json 帧 {fkey} 点光 {name} 数值异常")
+            parsed[name] = dict(
+                name=name,
+                position=pos_f,
+                intensity=inten_f,
+                light_rgb=rgb_f,
+                power=[inten_f * c for c in rgb_f],
+                radius=rad_f,
+            )
+        if ref is None:
+            ref = parsed
+        else:
+            if set(parsed.keys()) != set(ref.keys()):
+                raise ValueError(f"lights.json 帧 {fkey} 点光名称与首帧不一致：{sorted(parsed)} vs {sorted(ref)}")
+            for name in ref:
+                for field in ("position", "light_rgb"):
+                    if any(abs(a - b) > 1e-6 for a, b in zip(parsed[name][field], ref[name][field])):
+                        raise ValueError(f"lights.json 帧 {fkey} 点光 {name} 的 {field} 与首帧不一致")
+                for field in ("intensity", "radius"):
+                    if abs(parsed[name][field] - ref[name][field]) > 1e-6:
+                        raise ValueError(f"lights.json 帧 {fkey} 点光 {name} 的 {field} 与首帧不一致")
+
+    return dict(
+        background_radiance=bg_radiance,
+        point_lights=[ref[name] for name in sorted(ref)],
+        frame_count=len(frame_keys),
+    )
+
+
+def apply_oracle_env(env_light, env_info: dict, device="cuda"):
+    """将环境图设为均匀真值辐亮度并冻结，同时构造不可学的固定点光张量。"""
+    if getattr(env_light, "activation_name", None) != "exp":
+        raise ValueError(f"oracle_env 要求环境图激活函数为 exp，实际为 {getattr(env_light, 'activation_name', None)}")
+    bg = torch.tensor(env_info["background_radiance"], dtype=env_light.base.dtype, device=env_light.base.device)
+    with torch.no_grad():
+        env_light.base.data.copy_(torch.log(bg).view(1, 1, 3).expand_as(env_light.base.data))
+    env_light.base.requires_grad_(False)
+    base_init = env_light.base.detach().clone()
+
+    pts = env_info["point_lights"]
+    positions = torch.tensor([p["position"] for p in pts], dtype=torch.float32, device=device)
+    powers = torch.tensor([p["power"] for p in pts], dtype=torch.float32, device=device)
+    radii = torch.tensor([p["radius"] for p in pts], dtype=torch.float32, device=device)
+    return base_init, (positions, powers, radii)
+
+
 def linear_to_srgb_torch(x: torch.Tensor) -> torch.Tensor:
     """线性 RGB 转 sRGB（单次转换，clamp_min(1e-6) 避免 0 处导数非有限）。"""
     x = x.clamp(0.0, 1.0)
@@ -255,6 +367,32 @@ class Stage3Trainer(stage2.Trainer):
                 f"[ORACLE] 已加载 {len(self.oracle_albedos)} 帧训练真值反照率：{root / 'albedo'}",
                 flush=True,
             )
+        self.oracle_env_info = None
+        self.oracle_env_point_lights = None
+        self._oracle_env_base_init = None
+        self._oracle_env_stats_sum = None
+        self._oracle_env_stats_cnt = 0
+        self._last_oracle_env_stats = None
+        if args.oracle_env_dir:
+            self.oracle_env_info = load_oracle_env(Path(args.oracle_env_dir))
+            self._oracle_env_base_init, self.oracle_env_point_lights = apply_oracle_env(
+                self.env_light, self.oracle_env_info, device="cuda"
+            )
+            self._oracle_env_stats_sum = {
+                "point_diffuse_mean": 0.0,
+                "point_specular_mean": 0.0,
+                "sun_specular_mean": 0.0,
+                "env_specular_mean": 0.0,
+            }
+            print(
+                f"[ORACLE_ENV] 已冻结环境图 bg={self.oracle_env_info['background_radiance']}，"
+                f"加载 {len(self.oracle_env_info['point_lights'])} 盏固定点光（校对 {self.oracle_env_info['frame_count']} 帧）："
+                + ", ".join(
+                    f"{p['name']}(P={p['intensity']}W, r={p['radius']})"
+                    for p in self.oracle_env_info["point_lights"]
+                ),
+                flush=True,
+            )
         self.albedo_group = None
         if args.albedo_group_labels and args.lambda_albedo_group > 0:
             if bool(self.dataset.white_background) or not bool(torch.all(self.background == 0)):
@@ -340,6 +478,7 @@ class Stage3Trainer(stage2.Trainer):
             shading=shading,
             shading_normal=shading_normal,
             shading_albedo=shading_albedo,
+            point_lights=self.oracle_env_point_lights,
         )
         if self.oracle_normals is not None:
             self._oracle_valid_px += pkg["oracle_normal_valid_px"]
@@ -347,6 +486,17 @@ class Stage3Trainer(stage2.Trainer):
         if self.oracle_albedos is not None:
             self._oracle_albedo_valid_px += pkg["oracle_albedo_valid_px"]
             self._oracle_albedo_total_px += pkg["oracle_albedo_total_px"]
+        if self.oracle_env_point_lights is not None:
+            cur = {
+                "point_diffuse_mean": float(pkg["point_diffuse_mean"].item()),
+                "point_specular_mean": float(pkg["point_specular_mean"].item()),
+                "sun_specular_mean": float(pkg["sun_specular_mean"].item()),
+                "env_specular_mean": float(pkg["env_specular_mean"].item()),
+            }
+            self._last_oracle_env_stats = cur
+            for k, v in cur.items():
+                self._oracle_env_stats_sum[k] += v
+            self._oracle_env_stats_cnt += 1
         self.iters_only_diffuse_counter += 1
         image = pkg["render"] if self.iters_only_diffuse_counter > self.iters_only_diffuse else pkg["diffuse"]
         result = self.stage2_loss.compute(self, pkg, cam.original_image_train_light.cuda(), image)
@@ -419,6 +569,27 @@ class Stage3Trainer(stage2.Trainer):
                     f"[ORACLE] iter={it} shading_albedo_replace_ratio={ratio:.4f} ({valid}/{total})",
                     flush=True,
                 )
+        if self.oracle_env_point_lights is not None and self._last_oracle_env_stats is not None:
+            env_diff = float((self.env_light.base.detach() - self._oracle_env_base_init).abs().max().item())
+            cnt = max(self._oracle_env_stats_cnt, 1)
+            avg = {k: v / cnt for k, v in self._oracle_env_stats_sum.items()}
+            self.last["oracle_env_base_max_diff"] = env_diff
+            self.last.update(avg)
+            if it == self.load_iter + 100 or it % 1000 == 0 or it == self.opt.iterations:
+                cur = self._last_oracle_env_stats
+                print(
+                    f"[ORACLE_ENV] iter={it} step={it - self.load_iter} "
+                    f"point_diff={avg['point_diffuse_mean']:.6f} (cur={cur['point_diffuse_mean']:.6f}) "
+                    f"point_spec={avg['point_specular_mean']:.6f} (cur={cur['point_specular_mean']:.6f}) "
+                    f"sun_spec={avg['sun_specular_mean']:.6f} (cur={cur['sun_specular_mean']:.6f}) "
+                    f"env_spec={avg['env_specular_mean']:.6f} (cur={cur['env_specular_mean']:.6f}) "
+                    f"sun_intensity={self.last['sun_intensity']:.6f} "
+                    f"env_max_diff={env_diff:.3e}",
+                    flush=True,
+                )
+                for k in self._oracle_env_stats_sum:
+                    self._oracle_env_stats_sum[k] = 0.0
+                self._oracle_env_stats_cnt = 0
         if self.albedo_group is not None:
             self.last["albedo_group_active_ratio"] = self.albedo_group.mean_active_ratio
         with Path(self.args.model_path, "metrics.jsonl").open("a") as stream:
@@ -481,6 +652,7 @@ def main(config):
         gt_read=trainer.args.gt_read,
         oracle_normal=bool(trainer.args.oracle_normal_dir),
         oracle_albedo=bool(trainer.args.oracle_albedo_dir),
+        oracle_env=bool(trainer.args.oracle_env_dir),
         albedo_group=trainer.albedo_group is not None,
         bvh_rebuilds=trainer.rebuilds,
         iterations=[trainer.load_iter, trainer.opt.iterations],
@@ -509,6 +681,26 @@ def main(config):
         summary["oracle_albedo_replace_ratio"] = ratio
         print(
             f"[ORACLE] final shading_albedo_replace_ratio={ratio:.4f} ({valid}/{total})",
+            flush=True,
+        )
+    if trainer.args.oracle_env_dir:
+        base_diff = float((trainer.env_light.base.detach() - trainer._oracle_env_base_init).abs().max().item())
+        rad_diff = float(
+            (
+                trainer.env_light.activation(trainer.env_light.base.detach())
+                - trainer.env_light.activation(trainer._oracle_env_base_init)
+            )
+            .abs()
+            .max()
+            .item()
+        )
+        summary["oracle_env_dir"] = trainer.args.oracle_env_dir
+        summary["oracle_env_background_radiance"] = trainer.oracle_env_info["background_radiance"]
+        summary["oracle_env_point_lights"] = trainer.oracle_env_info["point_lights"]
+        summary["oracle_env_base_max_diff"] = base_diff
+        summary["oracle_env_radiance_max_diff"] = rad_diff
+        print(
+            f"[ORACLE_ENV] final env_base_max_diff={base_diff:.3e} env_radiance_max_diff={rad_diff:.3e}",
             flush=True,
         )
     if trainer.albedo_group is not None:

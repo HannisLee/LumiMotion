@@ -65,7 +65,7 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
               d_rotation_bias=None, depth_filtering=False, raster_settings_override=None, opt=None,
               training=False, relight=False, env_light=None, base_color_scale=None, material_only=False, rot_env_x=None,
               colmap_transform=False, override_dirs=None, skip_tracer=False, directional_lights=None,
-              pixel_weights=None, shading=None, shading_normal=None, shading_albedo=None):
+              pixel_weights=None, shading=None, shading_normal=None, shading_albedo=None, point_lights=None):
     """
     Render the scene. 
 
@@ -303,7 +303,7 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
         directional_lights = directional_lights_for_camera(pipe, viewpoint_camera)
     if directional_lights is None and env_light is None:
         raise ValueError('PBR着色需要环境光或显式方向光。')
-    if directional_lights is not None and scales is None:
+    if (directional_lights is not None or point_lights is not None) and scales is None:
         # Python covariance仅供光栅化；BVH trace仍需要实际动态scale/rotation。
         scales = pc.get_scaling + d_scaling
         rotations = pc.get_rotation_bias(d_rotation)
@@ -352,7 +352,7 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
                                             envlight=env_light, xyz=means3D, scales=scales, sh_features=sh_features, rotation=rotations,
                                             opacity=opacity, colmap_transform=colmap_transform,
                                             override_dirs=None, rot_env_x=None, skip_tracer=False, shading=shading,
-                                            directional_lights=directional_lights)
+                                            directional_lights=directional_lights, point_lights=point_lights)
     else:
         render_results = rendering_equation_chunk(rendered_base_color.permute(1, 2, 0)[mask],
                                                   rendered_roughness.permute(1, 2, 0)[mask],
@@ -390,6 +390,8 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
         # 保留原生PBR辐射度，供三阶段管线在线性域合成小幅Lambertian残差。
         "render_linear": (rendered_diffuse + rendered_specular) * render_alpha,
         "render_linear_unpremultiplied": rendered_diffuse + rendered_specular,
+        "diffuse_linear_unpremultiplied": rendered_diffuse,
+        "specular_linear_unpremultiplied": rendered_specular,
         "env_only": env_only,
         "render_sh": final_image_sh,
         "diffuse": rgb_to_srgb(rendered_diffuse),
@@ -419,6 +421,11 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
     if shading_albedo_valid is not None:
         results["oracle_albedo_valid_px"] = shading_albedo_valid[mask].sum()
         results["oracle_albedo_total_px"] = mask.sum()
+    if "point_diffuse" in render_results:
+        results["point_diffuse_mean"] = render_results["point_diffuse"].detach().mean()
+        results["point_specular_mean"] = render_results["point_specular"].detach().mean()
+        results["sun_specular_mean"] = render_results["sun_specular"].detach().mean()
+        results["env_specular_mean"] = render_results["env_specular"].detach().mean()
 
     if opt is not None and training and opt.train_ray:
         alpha = render_alpha.permute(1, 2, 0)[mask]
@@ -522,6 +529,7 @@ def rendering_equation(base_color, roughness, normals, position, viewdirs, pc, p
         # 前向与 1107/1115 snapshot 的 stage3_el_eldl_mixed 包装逐项一致。
         environment = dict(kwargs)
         environment['directional_lights'] = None
+        environment['point_lights'] = None
         shading = kwargs.get('shading')
         env_rough = roughness.detach() if shading is not None and shading.detach else roughness
         env = rendering_equation(base_color, env_rough, normals, position, viewdirs, pc, pipe, training, f0,
@@ -536,6 +544,20 @@ def rendering_equation(base_color, roughness, normals, position, viewdirs, pc, p
         summed = {'diffuse', 'specular', 'light_direct', 'light', 'light_blocked'}
         result = {k: (env[k] + sun[k] if k in summed else env[k]) for k in env}
         result['sun_visibility'] = sun['visibility']
+        if kwargs.get('point_lights') is not None:
+            pts = rendering_equation_point(
+                base_color, roughness, normals, position, viewdirs, pc, pipe,
+                kwargs['point_lights'], training=training, relight=relight, camera_center=camera_center,
+                xyz=xyz, scales=scales, rotation=rotation, opacity=opacity,
+                skip_tracer=kwargs.get('skip_tracer', False), shading=shading,
+            )
+            for k in summed:
+                if k in result and k in pts:
+                    result[k] = result[k] + pts[k]
+            result['point_diffuse'] = pts['diffuse']
+            result['point_specular'] = pts['specular']
+            result['sun_specular'] = sun['specular']
+            result['env_specular'] = env['specular']
         return result
     if kwargs.get('directional_lights') is not None:
         return rendering_equation_directional(base_color, roughness, normals, position, viewdirs, pc, pipe,
@@ -725,6 +747,81 @@ def rendering_equation_directional(base_color, roughness, normals, position, vie
     return dict(diffuse=diffuse, specular=specular, light_direct=direct, light_indirect=local_mean,
                 visibility=visibility.mean(1), light=transport.sum(1) / math.pi,
                 light_blocked=(irradiances[None] * (1-visibility)).sum(1))
+
+
+def rendering_equation_point(base_color, roughness, normals, position, viewdirs, pc, pipe,
+                             lights, training=False, relight=False, camera_center=None,
+                             xyz=None, scales=None, rotation=None, opacity=None,
+                             skip_tracer=False, shading=None):
+    """【ORACLE】固定点光直接照明：垂直照度 E=P/(4πr²)，中心漫反射 + 角半径 asin(R/r) 圆盘 GGX 高光。"""
+    positions, powers, radii = lights
+    positions = positions.to(device=normals.device, dtype=normals.dtype)
+    powers = powers.to(device=normals.device, dtype=normals.dtype)
+    radii = radii.to(device=normals.device, dtype=normals.dtype)
+    if (positions.ndim != 2 or positions.shape[-1] != 3 or not len(positions) or
+            powers.shape != positions.shape or radii.ndim != 1 or radii.shape[0] != len(positions) or
+            not torch.isfinite(positions).all() or not torch.isfinite(powers).all() or
+            not torch.isfinite(radii).all() or (powers < 0).any() or (radii < 0).any()):
+        raise ValueError('点光参数须为非空 K×3 位置、非负 K×3 功率与非负 K 半径。')
+    if len(normals) == 0:
+        rgb = base_color.new_zeros((0, 3))
+        return dict(diffuse=rgb, specular=rgb, light_direct=rgb, light_indirect=rgb,
+                    visibility=base_color.new_zeros((0, 1)), light=rgb, light_blocked=rgb)
+
+    vec = positions[None, :, :] - position[:, None, :]
+    dist_sq = (vec * vec).sum(dim=-1, keepdim=True).clamp_min(1e-4)
+    dist = dist_sq.sqrt()
+    incident = vec / dist
+    irradiances = powers[None, :, :] / (4.0 * math.pi * dist_sq)
+
+    if skip_tracer:
+        visibility = base_color.new_ones((len(normals), len(positions), 1))
+    else:
+        with torch.no_grad():
+            pos_d = position.detach()
+            inc_d = incident.detach()
+            d_lim = dist.squeeze(-1).detach() - pipe.light_t_min
+            traced = pc.trace(
+                pos_d.unsqueeze(1) + inc_d * pipe.light_t_min,
+                inc_d,
+                camera_center=camera_center,
+                xyz=xyz,
+                scales=scales,
+                rotation=rotation,
+                opacity=opacity,
+                use_zeros=True,
+            )
+            alpha = traced['alpha']
+            if 'depth' in traced and traced['depth'] is not None:
+                hit_t = traced['depth'] / alpha.clamp_min(1e-6)
+                occluded = (d_lim > 0.0) & (alpha > 1e-6) & (hit_t < d_lim)
+                eff_alpha = torch.where(occluded, alpha, torch.zeros_like(alpha))
+            else:
+                eff_alpha = alpha
+            visibility = (1.0 - eff_alpha[..., None]).clamp(0.0, 1.0)
+
+    cosine = (normals[:, None] * incident).sum(-1, keepdim=True).clamp_min(0.0)
+    transport = irradiances * visibility * cosine
+    diffuse = (base_color[:, None] / math.pi * transport).sum(1)
+    if getattr(pipe, 'wo_specular', False):
+        specular = torch.zeros_like(diffuse)
+    else:
+        angular_radius = torch.asin((radii[None, :] / dist.squeeze(-1)).clamp(0.0, 1.0 - 1e-6))
+        if shading is None:
+            f_s = GGX_specular(normals, viewdirs, incident, roughness, fresnel=0.04)
+        else:
+            f_s = shading.point_ggx(normals, viewdirs, incident, angular_radius, roughness, fresnel=0.04)
+        specular = (f_s * transport).sum(1)
+
+    return dict(
+        diffuse=diffuse,
+        specular=specular,
+        light_direct=irradiances.sum(1),
+        light_indirect=torch.zeros_like(base_color),
+        visibility=visibility.mean(1),
+        light=transport.sum(1) / math.pi,
+        light_blocked=(irradiances * (1.0 - visibility)).sum(1),
+    )
 
 
 def GGX_specular(
