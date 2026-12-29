@@ -11,6 +11,8 @@ case "$MODE" in cron|--draft|--now) ;; *) echo "用法：daily_report.sh [--draf
 R=/home/han.li/reproduce; REPO=$R/LumiMotion-mainline; JOBS=$R/output/派工; ROUNDS=$JOBS/rounds; OUT=$JOBS/daily
 export HOME=/home/han.li USER=han.li LANG=C.UTF-8 TZ=Asia/Tokyo
 export PATH=$HOME/.local/bin:$HOME/miniconda3/bin:/usr/local/bin:/usr/bin:/bin
+# agently-cli 按调用它的 agent 分开存账号；授权是在 Claude Code 里做的，crontab 里要指明，否则显示没登录
+export AGENTLY_WORKSPACE=claude
 mkdir -p "$OUT"; cd "$REPO" || exit 1
 note(){ echo "$(date '+%F %T') $*" | tee -a "$OUT/daily.log"; }
 
@@ -82,5 +84,5 @@ for try in 1 2 3; do
   # 1 服务端错误、4 网络错误可以重试；其他重试没用
   case $RC in 1|4) sleep 60 ;; *) break ;; esac
 done
-note "失败：没发出去，退出码 $RC（3 是授权失效，要重新运行 agently-cli auth login），详情 $NAME.send.txt"
+note "失败：没发出去，退出码 $RC（3 是授权失效，要重新运行 AGENTLY_WORKSPACE=claude agently-cli auth login），详情 $NAME.send.txt"
 exit 1
