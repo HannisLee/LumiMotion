@@ -25,7 +25,9 @@ SINCE="$(date -d yesterday +%F) 08:00"
 NAME=$DAY; [ "$MODE" = cron ] || NAME=$DAY-手动-$(date +%H%M%S)
 [ -e "$OUT/$NAME.md" ] && { note "跳过：$NAME.md 已经存在"; exit 0; }
 
-# 1. 收集材料
+# 1. 收集材料。先更新按天的额度记录，定时那份顺手提交，这样有存档
+QUOTA=$(python3 tools/usage_log.py report 2>&1)
+[ "$MODE" = cron ] && git -C LIHAN add DOC/额度记录.md && git -C LIHAN commit -q -m "额度记录：$DAY" -- DOC/额度记录.md
 mapfile -t REPORTS < <(find "$ROUNDS" -maxdepth 1 -name '*.md' ! -name '*.prompt.md' -newermt "$SINCE" | sort)
 raw_reports(){ [ ${#REPORTS[@]} -gt 0 ] || echo "这段时间没有启动过任何一轮。"; for f in "${REPORTS[@]}"; do printf '\n### 轮次 %s\n\n' "$(basename "$f" .md)"; cat "$f"; done; }
 LOGLINES=$(awk -v s="$SINCE" 'substr($0,1,16) >= s' "$ROUNDS/rounds.log")
@@ -35,6 +37,7 @@ OLD=$(git -C LIHAN rev-list -1 --before="$SINCE +0900" HEAD)
   [ -e "$JOBS/PAUSE" ] && printf '\n**自主循环现在是暂停状态（有 PAUSE 文件）。**\n'
   printf '\n## 用户建议\n'; cat LIHAN/DOC/用户建议.md
   printf '\n## 读邮件的流水\n'; awk -v s="$SINCE" 'substr($0,1,16) >= s' "$JOBS/replies/mail.log" 2>/dev/null
+  printf '\n## 额度记录\n%s\n' "$QUOTA"
   printf '\n## 每小时流水\n%s\n' "${LOGLINES:-没有任何记录，定时任务可能没在运行}"
   printf '\n## 每轮报告\n'; raw_reports
   printf '\n## 时段开始时的《当前状态》\n'; git -C LIHAN show "$OLD:DOC/当前状态.md" 2>/dev/null || echo "没查到"

@@ -12,7 +12,7 @@ import json
 import re
 import socket
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 OUT = Path("/home/han.li/reproduce/output")
@@ -154,7 +154,9 @@ def status(days):
         print(f"- {doc.name[:-3]}｜负责：{owner[1] if owner else '没写'}｜{state[1] if state else '没有状态行'}")
 
     print("\n## 训练目录")
-    for start in sorted(OUT.glob("1*/**/start_time.txt")):
+    # 编号只有月日，跨年会从 1231 变成 0101，所以按最近 30 天的日期找
+    recent = {(datetime.now(timezone(timedelta(hours=9))) - timedelta(days=i)).strftime("%m%d") for i in range(30)}
+    for start in sorted(f for d in OUT.iterdir() if d.name[:4] in recent for f in d.glob("**/start_time.txt")):
         run = start.parent
         if (now - start.stat().st_mtime) / 86400 > days or "smoke_test" in run.parts:
             continue
