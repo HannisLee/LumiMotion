@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # 每日汇报：由 garuda 的 crontab 每天 07:50（日本时间）叫一次，写好后等到 08:00 用 Agent Mail 发出。
-# 规则见 LIHAN/DOC/指导/自主迭代SOP.md。
+# 说明见 LIHAN/DOC/指导/日报与邮件.md。
 #   手动：bash tools/daily_report.sh --draft   只写不发
 #         bash tools/daily_report.sh --now     写好马上发
-#   用户直接回复这封邮件，每小时任务会读到（tools/fetch_replies.py），靠标题里的回信码确认是本人
 #   收件人：~/.config/lumimotion/daily_report_to（一行一个地址，不进仓库）
 #   存档：output/派工/daily/<日期>.md    流水：output/派工/daily/daily.log
 set -u
@@ -34,9 +33,9 @@ OLD=$(git -C LIHAN rev-list -1 --before="$SINCE +0900" HEAD)
 { cat tools/daily_prompt.md
   printf '\n\n# 材料\n\n## 统计时段\n%s 到 %s（日本时间）\n' "$SINCE" "$(date '+%F %H:%M')"
   [ -e "$JOBS/PAUSE" ] && printf '\n**自主循环现在是暂停状态（有 PAUSE 文件）。**\n'
+  printf '\n## 用户建议\n'; cat LIHAN/DOC/用户建议.md
+  printf '\n## 读邮件的流水\n'; awk -v s="$SINCE" 'substr($0,1,16) >= s' "$JOBS/replies/mail.log" 2>/dev/null
   printf '\n## 每小时流水\n%s\n' "${LOGLINES:-没有任何记录，定时任务可能没在运行}"
-  printf '\n## 用户的邮件回复：还没处理的\n'; timeout 300 python3 tools/fetch_replies.py 2>&1
-  printf '\n## 用户的邮件回复：处理记录\n'; cat LIHAN/DOC/用户回复.md
   printf '\n## 每轮报告\n'; raw_reports
   printf '\n## 时段开始时的《当前状态》\n'; git -C LIHAN show "$OLD:DOC/当前状态.md" 2>/dev/null || echo "没查到"
   printf '\n## 现在的《当前状态》\n'; cat LIHAN/DOC/当前状态.md
@@ -71,7 +70,7 @@ else
 fi
 [ "$MODE" = --draft ] && { note "只写不发：$OUT/$NAME.md"; exit 0; }
 
-printf '\n---\n\n**直接回复这封邮件**，就能调整方向、回答上面要你决定的事，或对日报提要求。下一个整点会读到，处理结果写在下一封日报里。请保留标题里的回信码。\n' >> "$OUT/$NAME.md"
+printf '\n---\n\n**直接回复这封邮件就能提建议**：每天 09:55、14:55、20:55 各读一次，记进建议文档，之后的每轮任务都会先看。请保留标题里的回信码。\n' >> "$OUT/$NAME.md"
 
 # 3. 等到 08:00 再发
 if [ "$MODE" = cron ]; then
@@ -79,7 +78,7 @@ if [ "$MODE" = cron ]; then
 fi
 mapfile -t TO < <(grep -E '^[^#[:space:]]+@[^[:space:]]+$' "$HOME/.config/lumimotion/daily_report_to" 2>/dev/null)
 [ ${#TO[@]} -gt 0 ] || { note "失败：没有收件人，请写 ~/.config/lumimotion/daily_report_to"; exit 1; }
-# 回信码：收件人回复时标题会带上，fetch_replies.py 靠它确认是本人。先存再发
+# 回信码：用户回复时标题会带上，read_mail.py 靠它确认是本人。先存再发
 CODE=$(python3 -c 'import secrets; print(secrets.token_hex(4))')
 (umask 077; echo "$DAY $CODE" >> "$HOME/.config/lumimotion/reply_codes") || { note "失败：回信码存不下来"; exit 1; }
 ARGS=(); for a in "${TO[@]}"; do ARGS+=(--to "$a"); done
