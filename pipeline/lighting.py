@@ -90,7 +90,13 @@ def write_direction_table(path, records: Dict[str, dict], directions: Dict[str, 
         d = d / np.linalg.norm(d)
         rec["light_dir_world"] = [float(x) for x in d]
         frames[key] = rec
-    payload = dict(coordinate_space="world", gt_directions_used=False, gt_read=False, **meta, frames=frames)
+    payload = {
+        "coordinate_space": "world",
+        "gt_directions_used": False,
+        "gt_read": False,
+        **meta,
+        "frames": frames,
+    }
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     Path(path).write_text(text)

@@ -23,6 +23,41 @@ import torch.nn.functional as F
 import nvdiffrast.torch as dr
 
 
+def apply_shading_normal(normal_map: torch.Tensor, shading_normal: torch.Tensor):
+    """用外部着色法线替换有效像素（有限且模长 > 0.5），无效像素回退到学到的 normal_map。"""
+    sn = shading_normal.to(device=normal_map.device, dtype=normal_map.dtype)
+    if sn.shape != normal_map.shape:
+        raise ValueError(f"shading_normal 形状 {tuple(sn.shape)} 与 normal_map {tuple(normal_map.shape)} 不匹配")
+    finite = torch.isfinite(sn).all(dim=-1, keepdim=True)
+    safe_sn = torch.where(finite, sn, torch.zeros_like(sn))
+    norm = safe_sn.norm(dim=-1, keepdim=True)
+    valid = finite & (norm > 0.5)
+    replaced = torch.where(valid, safe_sn / norm.clamp_min(1e-12), normal_map)
+    return replaced, valid[..., 0]
+
+
+def apply_shading_albedo(base_color_map: torch.Tensor, shading_albedo, valid_mask: torch.Tensor = None):
+    """用外部线性着色反照率替换有效像素，无效像素（NaN/非有限或掩码为假）回退到学到的 base_color_map。"""
+    if isinstance(shading_albedo, (tuple, list)):
+        if len(shading_albedo) != 2:
+            raise ValueError("shading_albedo 二元组须为 (albedo, valid_mask)")
+        shading_albedo, pair_mask = shading_albedo
+        if valid_mask is None:
+            valid_mask = pair_mask
+    sa = shading_albedo.to(device=base_color_map.device, dtype=base_color_map.dtype)
+    if sa.shape != base_color_map.shape:
+        raise ValueError(f"shading_albedo 形状 {tuple(sa.shape)} 与 base_color_map {tuple(base_color_map.shape)} 不匹配")
+    valid = torch.isfinite(sa).all(dim=-1, keepdim=True)
+    if valid_mask is not None:
+        vm = valid_mask.to(device=base_color_map.device, dtype=torch.bool)
+        if vm.shape != base_color_map.shape[:2]:
+            raise ValueError(f"shading_albedo 掩码形状 {tuple(vm.shape)} 与 {tuple(base_color_map.shape[:2])} 不匹配")
+        valid = valid & vm[..., None]
+    safe_sa = torch.where(valid, sa, torch.zeros_like(sa)).clamp(0.0, 1.0)
+    replaced = torch.where(valid, safe_sa, base_color_map)
+    return replaced, valid[..., 0]
+
+
 def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
               d_xyz, d_rotation, d_scaling, d_opacity=None, d_color=None, scaling_modifier=1.0,
               override_color=None, random_bg_color=False, detach_xyz=False,
@@ -30,7 +65,7 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
               d_rotation_bias=None, depth_filtering=False, raster_settings_override=None, opt=None,
               training=False, relight=False, env_light=None, base_color_scale=None, material_only=False, rot_env_x=None,
               colmap_transform=False, override_dirs=None, skip_tracer=False, directional_lights=None,
-              pixel_weights=None, shading=None):
+              pixel_weights=None, shading=None, shading_normal=None, shading_albedo=None, point_lights=None):
     """
     Render the scene. 
 
@@ -233,6 +268,9 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
     normal_map = render_normal.permute(1, 2, 0)
     normal_map = normal_map / render_alpha.permute(1, 2, 0).clamp_min(1e-6)
     normal_map = F.normalize(normal_map, dim=-1)
+    shading_normal_valid = None
+    if shading_normal is not None:
+        normal_map, shading_normal_valid = apply_shading_normal(normal_map, shading_normal)
 
     # rendered_base_color, rendered_roughness = rendered_features.split([3, 1], dim=0)
     if base_color_scale is not None:
@@ -243,6 +281,7 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
             "roughness": rendered_roughness*render_alpha,
             "base_color": rgb_to_srgb(rendered_base_color)*render_alpha + bg_color[:, None, None] * (1 - render_alpha),
             "base_color_linear": rendered_base_color*render_alpha + bg_color[:, None, None] * (1 - render_alpha),
+            "base_color_linear_unpremultiplied": rendered_base_color,
             "viewspace_points": means2D,
             "visibility_filter": radii > 0,
             "radii": radii,
@@ -264,7 +303,7 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
         directional_lights = directional_lights_for_camera(pipe, viewpoint_camera)
     if directional_lights is None and env_light is None:
         raise ValueError('PBR着色需要环境光或显式方向光。')
-    if directional_lights is not None and scales is None:
+    if (directional_lights is not None or point_lights is not None) and scales is None:
         # Python covariance仅供光栅化；BVH trace仍需要实际动态scale/rotation。
         scales = pc.get_scaling + d_scaling
         rotations = pc.get_rotation_bias(d_rotation)
@@ -300,8 +339,12 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
     rays_d = viewpoint_camera.rays_d_hw
     w_o = -rays_d
 
+    shading_albedo_valid = None
     if training:
-        render_results = rendering_equation(rendered_base_color.permute(1, 2, 0)[mask],
+        shading_base_color = rendered_base_color.permute(1, 2, 0)
+        if shading_albedo is not None:
+            shading_base_color, shading_albedo_valid = apply_shading_albedo(shading_base_color, shading_albedo)
+        render_results = rendering_equation(shading_base_color[mask],
                                             rendered_roughness.permute(1, 2, 0)[mask],
                                             normal_map[mask], points[mask], w_o[mask], pc,
                                             pipe=pipe, training=training, relight=relight,
@@ -309,7 +352,7 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
                                             envlight=env_light, xyz=means3D, scales=scales, sh_features=sh_features, rotation=rotations,
                                             opacity=opacity, colmap_transform=colmap_transform,
                                             override_dirs=None, rot_env_x=None, skip_tracer=False, shading=shading,
-                                            directional_lights=directional_lights)
+                                            directional_lights=directional_lights, point_lights=point_lights)
     else:
         render_results = rendering_equation_chunk(rendered_base_color.permute(1, 2, 0)[mask],
                                                   rendered_roughness.permute(1, 2, 0)[mask],
@@ -347,6 +390,8 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
         # 保留原生PBR辐射度，供三阶段管线在线性域合成小幅Lambertian残差。
         "render_linear": (rendered_diffuse + rendered_specular) * render_alpha,
         "render_linear_unpremultiplied": rendered_diffuse + rendered_specular,
+        "diffuse_linear_unpremultiplied": rendered_diffuse,
+        "specular_linear_unpremultiplied": rendered_specular,
         "env_only": env_only,
         "render_sh": final_image_sh,
         "diffuse": rgb_to_srgb(rendered_diffuse),
@@ -357,6 +402,7 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
         "roughness": rendered_roughness * render_alpha,
         "base_color": rgb_to_srgb(rendered_base_color) * render_alpha + bg_color[:, None, None] * (1 - render_alpha),
         "base_color_linear": rendered_base_color * render_alpha + bg_color[:, None, None] * (1 - render_alpha),
+        "base_color_linear_unpremultiplied": rendered_base_color,
         "viewspace_points": means2D,
         "visibility_filter": radii > 0,
         "radii": radii,
@@ -369,6 +415,17 @@ def render_ir(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
         'surf_normal': surf_normal,
         "ray_light_direct": light_direct
     }
+    if shading_normal_valid is not None:
+        results["oracle_normal_valid_px"] = shading_normal_valid[mask].sum()
+        results["oracle_normal_total_px"] = mask.sum()
+    if shading_albedo_valid is not None:
+        results["oracle_albedo_valid_px"] = shading_albedo_valid[mask].sum()
+        results["oracle_albedo_total_px"] = mask.sum()
+    if "point_diffuse" in render_results:
+        results["point_diffuse_mean"] = render_results["point_diffuse"].detach().mean()
+        results["point_specular_mean"] = render_results["point_specular"].detach().mean()
+        results["sun_specular_mean"] = render_results["sun_specular"].detach().mean()
+        results["env_specular_mean"] = render_results["env_specular"].detach().mean()
 
     if opt is not None and training and opt.train_ray:
         alpha = render_alpha.permute(1, 2, 0)[mask]
@@ -468,10 +525,11 @@ def rendering_equation(base_color, roughness, normals, position, viewdirs, pc, p
                        rotation=None, opacity=None, **kwargs):
     if kwargs.get('directional_lights') is not None and envlight is not None:
         # 原生统一混合光：EnvLight 半球积分（含 BVH V_env，间接光按 pipe.wo_indirect）
-        # 与 SUN delta 直射（1-ray BVH V_sun，强制不重复 SH 间接项）在线性辐亮度相加。
+        # 与 SUN 直射（1-ray BVH V_sun，强制不重复 SH 间接项）在线性辐亮度相加。
         # 前向与 1107/1115 snapshot 的 stage3_el_eldl_mixed 包装逐项一致。
         environment = dict(kwargs)
         environment['directional_lights'] = None
+        environment['point_lights'] = None
         shading = kwargs.get('shading')
         env_rough = roughness.detach() if shading is not None and shading.detach else roughness
         env = rendering_equation(base_color, env_rough, normals, position, viewdirs, pc, pipe, training, f0,
@@ -486,6 +544,20 @@ def rendering_equation(base_color, roughness, normals, position, viewdirs, pc, p
         summed = {'diffuse', 'specular', 'light_direct', 'light', 'light_blocked'}
         result = {k: (env[k] + sun[k] if k in summed else env[k]) for k in env}
         result['sun_visibility'] = sun['visibility']
+        if kwargs.get('point_lights') is not None:
+            pts = rendering_equation_point(
+                base_color, roughness, normals, position, viewdirs, pc, pipe,
+                kwargs['point_lights'], training=training, relight=relight, camera_center=camera_center,
+                xyz=xyz, scales=scales, rotation=rotation, opacity=opacity,
+                skip_tracer=kwargs.get('skip_tracer', False), shading=shading,
+            )
+            for k in summed:
+                if k in result and k in pts:
+                    result[k] = result[k] + pts[k]
+            result['point_diffuse'] = pts['diffuse']
+            result['point_specular'] = pts['specular']
+            result['sun_specular'] = sun['specular']
+            result['env_specular'] = env['specular']
         return result
     if kwargs.get('directional_lights') is not None:
         return rendering_equation_directional(base_color, roughness, normals, position, viewdirs, pc, pipe,
@@ -625,7 +697,7 @@ def rendering_equation_directional(base_color, roughness, normals, position, vie
                                   lights, training=False, relight=False, camera_center=None,
                                   xyz=None, scales=None, sh_features=None, rotation=None, opacity=None,
                                   skip_tracer=False, force_no_indirect=False, shading=None):
-    """SUN是离散delta光源：直接求和BRDF×辐照度×cos×透射率，不做半球面积加权。"""
+    """SUN 直射：BRDF（可选圆盘平均）×辐照度×中心 cos×中心透射率。"""
     directions, irradiances = lights
     directions = directions.to(device=normals.device, dtype=normals.dtype)
     irradiances = irradiances.to(device=normals.device, dtype=normals.dtype)
@@ -651,7 +723,7 @@ def rendering_equation_directional(base_color, roughness, normals, position, vie
     cosine = (normals[:, None] * incident).sum(-1, keepdim=True).clamp_min(0)
     transport = irradiances[None] * visibility * cosine
     diffuse = (base_color[:, None] / math.pi * transport).sum(1)
-    ggx = GGX_specular if shading is None else shading.ggx
+    ggx = GGX_specular if shading is None else shading.sun_ggx
     specular = (ggx(normals, viewdirs, incident, roughness, fresnel=.04) * transport).sum(1)
     local_mean = torch.zeros_like(base_color)
     # 保留原生Stage1 SH间接光近似；转灯时仍是来源照明的近似，可用wo_indirect_relight关闭。
@@ -675,6 +747,81 @@ def rendering_equation_directional(base_color, roughness, normals, position, vie
     return dict(diffuse=diffuse, specular=specular, light_direct=direct, light_indirect=local_mean,
                 visibility=visibility.mean(1), light=transport.sum(1) / math.pi,
                 light_blocked=(irradiances[None] * (1-visibility)).sum(1))
+
+
+def rendering_equation_point(base_color, roughness, normals, position, viewdirs, pc, pipe,
+                             lights, training=False, relight=False, camera_center=None,
+                             xyz=None, scales=None, rotation=None, opacity=None,
+                             skip_tracer=False, shading=None):
+    """【ORACLE】固定点光直接照明：垂直照度 E=P/(4πr²)，中心漫反射 + 角半径 asin(R/r) 圆盘 GGX 高光。"""
+    positions, powers, radii = lights
+    positions = positions.to(device=normals.device, dtype=normals.dtype)
+    powers = powers.to(device=normals.device, dtype=normals.dtype)
+    radii = radii.to(device=normals.device, dtype=normals.dtype)
+    if (positions.ndim != 2 or positions.shape[-1] != 3 or not len(positions) or
+            powers.shape != positions.shape or radii.ndim != 1 or radii.shape[0] != len(positions) or
+            not torch.isfinite(positions).all() or not torch.isfinite(powers).all() or
+            not torch.isfinite(radii).all() or (powers < 0).any() or (radii < 0).any()):
+        raise ValueError('点光参数须为非空 K×3 位置、非负 K×3 功率与非负 K 半径。')
+    if len(normals) == 0:
+        rgb = base_color.new_zeros((0, 3))
+        return dict(diffuse=rgb, specular=rgb, light_direct=rgb, light_indirect=rgb,
+                    visibility=base_color.new_zeros((0, 1)), light=rgb, light_blocked=rgb)
+
+    vec = positions[None, :, :] - position[:, None, :]
+    dist_sq = (vec * vec).sum(dim=-1, keepdim=True).clamp_min(1e-4)
+    dist = dist_sq.sqrt()
+    incident = vec / dist
+    irradiances = powers[None, :, :] / (4.0 * math.pi * dist_sq)
+
+    if skip_tracer:
+        visibility = base_color.new_ones((len(normals), len(positions), 1))
+    else:
+        with torch.no_grad():
+            pos_d = position.detach()
+            inc_d = incident.detach()
+            d_lim = dist.squeeze(-1).detach() - pipe.light_t_min
+            traced = pc.trace(
+                pos_d.unsqueeze(1) + inc_d * pipe.light_t_min,
+                inc_d,
+                camera_center=camera_center,
+                xyz=xyz,
+                scales=scales,
+                rotation=rotation,
+                opacity=opacity,
+                use_zeros=True,
+            )
+            alpha = traced['alpha']
+            if 'depth' in traced and traced['depth'] is not None:
+                hit_t = traced['depth'] / alpha.clamp_min(1e-6)
+                occluded = (d_lim > 0.0) & (alpha > 1e-6) & (hit_t < d_lim)
+                eff_alpha = torch.where(occluded, alpha, torch.zeros_like(alpha))
+            else:
+                eff_alpha = alpha
+            visibility = (1.0 - eff_alpha[..., None]).clamp(0.0, 1.0)
+
+    cosine = (normals[:, None] * incident).sum(-1, keepdim=True).clamp_min(0.0)
+    transport = irradiances * visibility * cosine
+    diffuse = (base_color[:, None] / math.pi * transport).sum(1)
+    if getattr(pipe, 'wo_specular', False):
+        specular = torch.zeros_like(diffuse)
+    else:
+        angular_radius = torch.asin((radii[None, :] / dist.squeeze(-1)).clamp(0.0, 1.0 - 1e-6))
+        if shading is None:
+            f_s = GGX_specular(normals, viewdirs, incident, roughness, fresnel=0.04)
+        else:
+            f_s = shading.point_ggx(normals, viewdirs, incident, angular_radius, roughness, fresnel=0.04)
+        specular = (f_s * transport).sum(1)
+
+    return dict(
+        diffuse=diffuse,
+        specular=specular,
+        light_direct=irradiances.sum(1),
+        light_indirect=torch.zeros_like(base_color),
+        visibility=visibility.mean(1),
+        light=transport.sum(1) / math.pi,
+        light_blocked=(irradiances * (1.0 - visibility)).sum(1),
+    )
 
 
 def GGX_specular(

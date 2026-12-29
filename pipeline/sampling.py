@@ -4,7 +4,7 @@ import math
 import numpy as np
 import torch
 import torch.nn.functional as F
-from gaussian_renderer.render_ir import render_ir
+from gaussian_renderer.render_ir import apply_shading_normal, render_ir
 from scene.stage2_photometric import frame_key
 
 
@@ -18,6 +18,7 @@ class SunSampler:
         self.cameras = trainer.original_train_cameras
         self.on_demand = trainer.dataset.load2gpu_on_the_fly
         self.args = trainer.args
+        self.oracle_normals = getattr(trainer, "oracle_normals", None)
         self.refresh()
 
     def weights(self, cam):
@@ -94,6 +95,8 @@ class SunSampler:
         idx = torch.nonzero(mask_alpha.reshape(-1), as_tuple=False).squeeze(1)
         info = dict(n=int(idx.numel()), idx=idx, w=None)
         n = F.normalize(pkg["rend_normal"].permute(1, 2, 0) / alpha[..., None].clamp_min(1e-6), dim=-1)
+        if self.oracle_normals is not None:
+            n, _ = apply_shading_normal(n, self.oracle_normals[key])
         v = F.normalize(-cam.rays_d_hw, dim=-1)
         l = F.normalize(self.sun.direction(key).detach().reshape(1, 1, 3), dim=-1)
         n = n * torch.sign((n * v).sum(-1, keepdim=True))

@@ -3,11 +3,23 @@
 import argparse
 import ast
 import json
+import math
 import os
 from pathlib import Path
 import sys
 
 import yaml
+
+
+SUN_DEFAULTS = {"sun_angular_radius_deg": 0.0, "sun_disk_samples": 512}
+OPTIONAL_DEFAULTS = {
+    **SUN_DEFAULTS,
+    "oracle_normal_dir": "",
+    "oracle_albedo_dir": "",
+    "oracle_env_dir": "",
+    "albedo_group_labels": "",
+    "lambda_albedo_group": 0.0,
+}
 
 
 def runtime():
@@ -28,7 +40,8 @@ def config_args():
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--set", nargs="+", default=[], action="extend", metavar="键=值")
     args = parser.parse_args()
-    config = yaml.safe_load(args.config.read_text())
+    # 旧 YAML 也允许通过 --set 打开圆盘灯或真值法线。
+    config = {**OPTIONAL_DEFAULTS, **yaml.safe_load(args.config.read_text())}
     for item in args.set:
         key, sep, value = item.partition("=")
         if not sep or key not in config:
@@ -46,9 +59,10 @@ def architecture(parent):
 
 
 def configure(parser, config):
+    for key, default in OPTIONAL_DEFAULTS.items():
+        config.setdefault(key, default)
     fixed = dict(
         arm="E2",
-        arm_role="estimated_light",
         env_spec="ss",
         ggx_stable=True,
         sun_is_use_vis=1,
@@ -65,6 +79,7 @@ def configure(parser, config):
         test_light_folder="images",
     )
     options = {
+        "arm_role": str,
         "dataset_tag": str,
         "source_path": str,
         "stage1_model_path": str,
@@ -85,6 +100,13 @@ def configure(parser, config):
         "env_rough_detach": bool,
         "sun_is_beta": float,
         "sun_is_sigma_deg": float,
+        "sun_angular_radius_deg": float,
+        "sun_disk_samples": int,
+        "oracle_normal_dir": str,
+        "oracle_albedo_dir": str,
+        "oracle_env_dir": str,
+        "albedo_group_labels": str,
+        "lambda_albedo_group": float,
         "is_refresh_every": int,
         "rot_lr": float,
         "lambda_normal_depth": float,
@@ -102,11 +124,60 @@ def configure(parser, config):
             parser.error(f"参照路径要求 {key}={expected}")
     if set(config) != set(options) | set(fixed):
         parser.error(f"配置字段不匹配 {set(config) ^ (set(options) | set(fixed))}")
+    radius = config["sun_angular_radius_deg"]
+    if type(radius) not in (int, float) or not 0 <= radius <= 30:
+        parser.error("sun_angular_radius_deg 应在 0 到 30 度之间")
+    lam_ag = config["lambda_albedo_group"]
+    if type(lam_ag) not in (int, float) or not math.isfinite(lam_ag) or lam_ag < 0:
+        parser.error("lambda_albedo_group 应为有限非负数")
     for key, kind in options.items():
         if kind is float:
             config[key] = float(config[key])
         if type(config[key]) is not kind:
             parser.error(f"{key} 应为 {kind.__name__}")
+    if config["sun_disk_samples"] < 1:
+        parser.error("sun_disk_samples 必须是正整数")
+    if config["arm_role"] not in ("estimated_light", "oracle_light"):
+        parser.error("arm_role 只能是 estimated_light 或 oracle_light")
+    oracle = config["arm_role"] == "oracle_light"
+    if oracle and "ORACLE" not in str(Path(config["model_path"]).absolute()):
+        parser.error("使用真值灯方向时，输出路径必须含 ORACLE")
+    if config["oracle_normal_dir"]:
+        if not oracle:
+            parser.error("使用真值法线时，arm_role 必须为 oracle_light")
+        if "ORACLE" not in str(Path(config["model_path"]).absolute()):
+            parser.error("使用真值法线时，输出路径必须含 ORACLE")
+        normal_root = Path(config["oracle_normal_dir"]).resolve()
+        if not (normal_root / "normal_exr").is_dir():
+            parser.error(f"真值法线目录不存在：{normal_root / 'normal_exr'}")
+        config["oracle_normal_dir"] = str(normal_root)
+    if config["oracle_albedo_dir"]:
+        if not oracle:
+            parser.error("使用真值反照率时，arm_role 必须为 oracle_light")
+        if "ORACLE" not in str(Path(config["model_path"]).absolute()):
+            parser.error("使用真值反照率时，输出路径必须含 ORACLE")
+        albedo_root = Path(config["oracle_albedo_dir"]).resolve()
+        if not (albedo_root / "albedo").is_dir():
+            parser.error(f"真值反照率目录不存在：{albedo_root / 'albedo'}")
+        config["oracle_albedo_dir"] = str(albedo_root)
+    if config["oracle_env_dir"]:
+        if not oracle:
+            parser.error("使用真值环境光时，arm_role 必须为 oracle_light")
+        if "ORACLE" not in str(Path(config["model_path"]).absolute()):
+            parser.error("使用真值环境光时，输出路径必须含 ORACLE")
+        env_root = Path(config["oracle_env_dir"]).resolve()
+        if not (env_root / "environment.json").is_file() or not (env_root / "lights.json").is_file():
+            parser.error(f"真值环境光目录缺少 environment.json 或 lights.json：{env_root}")
+        config["oracle_env_dir"] = str(env_root)
+    has_ag_labels = bool(config["albedo_group_labels"])
+    has_ag_lambda = config["lambda_albedo_group"] > 0.0
+    if has_ag_labels != has_ag_lambda:
+        parser.error("albedo_group_labels 和 lambda_albedo_group 必须同时提供或同时不提供")
+    if has_ag_labels:
+        labels_path = Path(config["albedo_group_labels"]).resolve()
+        if not labels_path.is_file():
+            parser.error(f"反照率分组标签文件不存在：{labels_path}")
+        config["albedo_group_labels"] = str(labels_path)
     if not (
         0 < config["rough_init"] < 1
         and 0 <= config["sun_is_beta"] <= 1
@@ -134,8 +205,8 @@ def configure(parser, config):
         if path.name == "lights.json" or not path.is_file():
             parser.error(f"需要估光输出 {name}")
         meta = json.loads(path.read_text())
-        if meta.get("gt_read") is not False or meta.get("gt_directions_used") is not False:
-            parser.error("方向表缺少零真值声明")
+        if meta.get("gt_read") is not oracle or meta.get("gt_directions_used") is not oracle:
+            parser.error("方向表的真值声明与 arm_role 不一致")
         config[name] = str(path)
     if config["joint_init_npz"] and not Path(config["joint_init_npz"]).is_file():
         parser.error("静态联合初值不存在")
@@ -144,5 +215,5 @@ def configure(parser, config):
         **config,
         pbr_geometry_warmup=min(2000, config["iterations"] - config["load_iter"] - 1),
         pbr_detach_sun_visibility=True,
-        gt_read=False,
+        gt_read=oracle,
     )
