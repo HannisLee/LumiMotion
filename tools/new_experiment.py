@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """实验编号申请工具。
 
-按项目规范为新实验原子抢号（UTC 月日四位 + 两位序号），自动创建：
+按项目规范为新实验原子抢号（日本时间月日四位 + 两位序号），自动创建：
 1. 锁目录：<LM_OUTPUT_ROOT>/.locks/<日期-序号>（保留不删，防止撞号）
 2. 输出目录及 README.md：<LM_OUTPUT_ROOT>/<编号-数据集-特征>/README.md
    （--smoke 模式下位于 <LM_OUTPUT_ROOT>/smoke_test/ 下）
@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -24,6 +24,7 @@ import subprocess
 import sys
 from typing import Iterable, Optional
 
+JST = timezone(timedelta(hours=9))  # 编号、分支名和文档日期一律用日本时间（2026-12-30 改，之前是 UTC）
 DEFAULT_OUTPUT_ROOT = Path("/home/han.li/reproduce/output")
 DEFAULT_DOC_ROOT = Path("/home/han.li/reproduce/LIHAN/DOC")
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -199,7 +200,7 @@ def allocate_experiment(
 
     if now_utc is None:
         now_utc = datetime.now(timezone.utc)
-    mmdd = now_utc.strftime("%m%d")
+    mmdd = now_utc.astimezone(JST).strftime("%m%d")
     created_utc = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     locks_dir = output_root / ".locks"
