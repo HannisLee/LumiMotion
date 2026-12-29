@@ -13,6 +13,8 @@ note(){ echo "$(date '+%F %T') $*" >> "$LOG/rounds.log"; }
 
 exec 9>"/tmp/$USER-hourly-round.lock"
 flock -n 9 || { note "跳过：上一轮还没结束"; exit 0; }
+# 开工前先存档：不管这轮跳不跳过，已提交的代码和文档每小时都有一份在 backup
+SAVED=$(bash tools/backup.sh 2>&1) || note "注意：$(grep -m 1 失败 <<< "$SAVED")"
 [ -e "$JOBS/PAUSE" ] && { note "跳过：有 PAUSE 文件"; exit 0; }
 
 STATUS=$(python3 tools/iterate.py status 2>&1) || { note "失败：iterate.py status 出错：$(tail -n 1 <<< "$STATUS")"; exit 1; }
@@ -32,10 +34,10 @@ fi
 USAGE=$(timeout 60 env -u CLAUDE_CODE_OAUTH_TOKEN claude -p "/usage" --strict-mcp-config < /dev/null 2>/dev/null | grep -E '% used')
 
 note "开始 $T"
-{ cat tools/hourly_prompt.md; printf '\n\n## 开始时间\n%s（日本时间）\n\n## Claude 额度\n%s\n\n## 状态检查（刚刚运行的）\n%s\n' "$(date '+%F %H:%M')" "${USAGE:-没查到。按 SOP 第六节，这轮最多派 1 件}" "$STATUS"; } > "$LOG/$T.prompt.md"
-# 不加载 MCP：无人值守时用不到 Slack、邮件等外部工具。auto 模式下需要人批准的操作会被拒绝。
+{ cat tools/hourly_prompt.md; printf '\n\n## 开始时间\n%s（日本时间）\n\n## Claude 额度\n%s\n\n## 代码存档（刚刚运行的）\n%s\n\n## 状态检查（刚刚运行的）\n%s\n' "$(date '+%F %H:%M')" "${USAGE:-没查到。按 SOP 第六节，这轮最多派 1 件}" "$SAVED" "$STATUS"; } > "$LOG/$T.prompt.md"
+# 不加载 MCP：无人值守时用不到 Slack、邮件等外部工具。权限是 bypass（用户 2026-12-30 决定）：不再拦操作，边界只靠提示词和 SOP。
 # --add-dir：output/ 和 LIHAN/ 是指到仓库外的软链接，不加就写不进去（用户 2026-12-30 同意）。
-timeout "${ROUND_LIMIT:-50m}" claude -p -n "自主迭代 $T" --model claude-opus-5-6 --permission-mode auto --permission-prompts none \
+timeout "${ROUND_LIMIT:-50m}" claude -p -n "自主迭代 $T" --model claude-opus-5-6 --permission-mode bypassPermissions --permission-prompts none \
   --add-dir "$R/output" "$R/LIHAN" --strict-mcp-config --output-format json < "$LOG/$T.prompt.md" > "$LOG/$T.json" 2> "$LOG/$T.err" 9>&-
 RC=$?
 SUMMARY=$(python3 - "$LOG/$T" "$RC" <<'PY'

@@ -49,7 +49,7 @@ if [ -s "$TOKEN" ]; then
   case "$KEY" in sk-ant-oat*) export CLAUDE_CODE_OAUTH_TOKEN="$KEY" ;; esac
   unset KEY
 fi
-timeout 9m claude -p -n "每日汇报 $DAY" --model claude-opus-5-6 --tools "Read,Grep,Glob" --add-dir "$R/LIHAN" --add-dir "$R/output" --permission-mode dontAsk --permission-prompts none \
+timeout 9m claude -p -n "每日汇报 $DAY" --model claude-opus-5-6 --tools "Read,Grep,Glob" --add-dir "$R/LIHAN" --add-dir "$R/output" --permission-mode bypassPermissions --permission-prompts none \
   --strict-mcp-config --output-format json < "$OUT/$NAME.prompt.txt" > "$OUT/$NAME.json" 2> "$OUT/$NAME.err" 8>&-
 if python3 - "$OUT/$NAME" <<'PY'
 import json, sys
